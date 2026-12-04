@@ -109,7 +109,7 @@ const path = require("node:path");
       await page.$$eval("[data-level]", (els) =>
         els.map((e) => e.dataset.level),
       ),
-      ["read", "write", "execute", "developer", "owner", "custom"],
+      ["read", "write", "execute", "developer", "owner", "shared", "custom"],
     );
     check((await text("[data-level=developer]")).includes("New"), true);
     await page.click("[data-level=developer]");
@@ -232,6 +232,102 @@ const path = require("node:path");
       true,
     );
 
+    // Shared owner group: abc owns the objects, xyz must ALTER/DROP them.
+    await page.click("#wiz-restart");
+    await page.click("[data-who=existing]");
+    await type("#wiz-name", "abc");
+    await next();
+    check(
+      (await text("[data-level=shared]")).includes("Shared owner group"),
+      true,
+    );
+    check((await text("[data-level=shared]")).includes("New"), true);
+    await page.click("[data-level=shared]");
+    check(await visible(".shared-box"), true);
+    check(
+      (await text(".shared-box .warn-note")).includes("RDS / Aurora"),
+      true,
+    );
+    check(await page.$eval("#wiz-reassign", (e) => e.checked), true);
+    check(await visible("#wiz-owners-in"), true);
+    check(
+      await page.$$eval("#wiz-owners-chips .chip", (els) =>
+        els.map((e) => e.firstChild.textContent.trim()),
+      ),
+      ["abc"],
+    );
+    await next();
+    check(
+      (await text("#wiz-message")).includes("Enter an owner group name"),
+      true,
+    );
+    await type("#wiz-database", "appdb");
+    await tag("schemas", "app");
+    await type("#wiz-owner-group", "abc");
+    await next();
+    check(
+      (await text("#wiz-message")).includes("must differ from the step 1 role"),
+      true,
+    );
+    await type("#wiz-owner-group", "app_owner");
+    check(await text("#wiz-reassign-to"), "app_owner");
+    await tag("sharers", "xyz");
+    await page.screenshot({
+      path: path.join(artifacts, "wizard-shared-step2.png"),
+      fullPage: true,
+    });
+    await next();
+    await next();
+    out = await sql();
+    check(
+      out.includes(
+        'GRANT "app_owner" TO "abc", "xyz" WITH INHERIT TRUE, SET TRUE;',
+      ),
+      true,
+    );
+    check(out.includes('REASSIGN OWNED BY "abc" TO "app_owner";'), true);
+    check(out.includes('CREATE ROLE "app_owner" NOLOGIN'), true);
+    check(
+      out.includes('GRANT USAGE, CREATE ON SCHEMA "app" TO "app_owner";'),
+      true,
+    );
+    check(out.indexOf("-- RDS / Aurora") < out.indexOf("BEGIN;"), true);
+    check(out.includes("-- Before CREATE, run SET ROLE app_owner;"), true);
+    check(
+      out.indexOf('GRANT "app_owner" TO') < out.indexOf("REASSIGN OWNED BY"),
+      true,
+    );
+    check(
+      (await text("#wiz-roles")).includes(
+        "Shared owner group app_owner with abc, xyz on app in appdb",
+      ),
+      true,
+    );
+    await page.screenshot({
+      path: path.join(artifacts, "wizard-shared-review.png"),
+      fullPage: true,
+    });
+    await page.select("#version", "14");
+    check((await sql()).includes('GRANT "app_owner" TO "abc", "xyz";'), true);
+    await page.select("#version", "17");
+    // REASSIGN off: the owners field goes away and the statement is gone.
+    await page.click("[data-go='2']");
+    await page.click("#wiz-reassign");
+    check(await page.$("#wiz-owners-in"), null);
+    await next();
+    await next();
+    check((await sql()).includes("REASSIGN OWNED BY"), false);
+    // Clash with a LOGIN named like the group.
+    await page.click("#wiz-add-role");
+    await page.click("[data-who=login]");
+    await type("#wiz-name", "app_owner");
+    check(
+      (await text("#wiz-message")).includes(
+        '"app_owner" is a NOLOGIN group in step 1 and a LOGIN role in step 2.',
+      ),
+      true,
+    );
+
     // Theme: switch persists in the shared mg-theme key and survives reload.
     check(await page.$eval("html", (e) => e.dataset.themePref), "auto");
     await page.click("[data-theme-choice=dark]");
@@ -293,7 +389,7 @@ const path = require("node:path");
     check(external, []);
     check(errors, []);
     console.log(
-      `PASS: ${checks} wizard browser checks on ${await browser.version()}. Steps and validation, login + Developer SQL in one run, groups and PG14/17 membership, clash message and recovery, existing role + Execute, copy, theme switch with the shared mg-theme key, More with the full builder, mobile layout, no external requests.`,
+      `PASS: ${checks} wizard browser checks on ${await browser.version()}. Steps and validation, login + Developer SQL in one run, groups and PG14/17 membership, clash message and recovery, existing role + Execute, the Shared owner group card (validation, SQL, PG14 syntax, REASSIGN off, clash), copy, theme switch with the shared mg-theme key, More with the full builder, mobile layout, no external requests.`,
     );
   } finally {
     await browser.close();

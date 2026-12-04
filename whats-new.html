@@ -37,6 +37,20 @@
       <p class="hint">PG role grantor builds PostgreSQL and Aurora PostgreSQL permission scripts in your browser. <a href="./">Open the site</a>.</p>
 
       <section class="card release">
+        <h2>Unreleased (v12) · shared owner group</h2>
+        <ul>
+          <li><strong>New level: Shared owner group</strong>. When several logins must ALTER and DROP the same objects, for example objects owned by <code>abc</code> that <code>xyz</code> has to manage, the wizard creates a NOLOGIN owner group, adds the logins to it and moves the existing objects to it.</li>
+          <li><strong>Move existing objects</strong> with <code>REASSIGN OWNED BY ... TO</code> the group. It is ticked by default and you can untick it. It runs per database, moves every object the old owner owns in the connected database (all schemas, plus any database or tablespace it owns) and does not move privileges.</li>
+          <li><strong>Notes in the SQL</strong>: on RDS and Aurora the user running the script must be a member of the current owner role, and run <code>SET ROLE</code> to the group before CREATE so new objects belong to the group.</li>
+          <li>Optional default privileges for the group. The name clash check still applies.</li>
+        </ul>
+        <pre><code>-- abc and xyz share app_owner on schema app in appdb
+GRANT USAGE, CREATE ON SCHEMA "app" TO "app_owner";
+GRANT "app_owner" TO "abc", "xyz" WITH INHERIT TRUE, SET TRUE;
+REASSIGN OWNED BY "abc" TO "app_owner";</code></pre>
+      </section>
+
+      <section class="card release">
         <h2>Unreleased (v11) · role wizard</h2>
         <ul>
           <li><strong>Four-step wizard</strong>: Who, What access, Add to groups, Review. It replaces Create role, Access setup and Membership as the main way to build a script.</li>

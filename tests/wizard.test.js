@@ -204,6 +204,7 @@ test("wizard presets: read, write, execute, owner and custom generate the docume
     "execute",
     "developer",
     "owner",
+    "shared",
     "custom",
   ]);
   assert.deepEqual(levelGrants("developer").database, ["CONNECT", "TEMPORARY"]);
@@ -323,5 +324,76 @@ test("wizard: verification and plan review understand role steps", () => {
       .map((p) => p.phase)
       .join(""),
     "011111",
+  );
+});
+
+// Shared owner group level.
+const shared = (extra) =>
+  role({
+    who: "existing",
+    password: undefined,
+    name: "abc",
+    level: "shared",
+    schemas: ["app"],
+    ownerGroup: "app_owner",
+    sharers: ["xyz"],
+    owners: ["abc"],
+    ...extra,
+  });
+test("shared owner group: group, memberships (16+ options), REASSIGN last, RDS warning on top", () => {
+  const v16 = sql([shared({})]);
+  assert.match(v16, /CREATE ROLE "app_owner" NOLOGIN/);
+  assert.match(
+    v16,
+    /GRANT "app_owner" TO "abc", "xyz" WITH INHERIT TRUE, SET TRUE;/,
+  );
+  assert.match(v16, /REASSIGN OWNED BY "abc" TO "app_owner";/);
+  assert.match(v16, /GRANT USAGE, CREATE ON SCHEMA "app" TO "app_owner";/);
+  assert.doesNotMatch(v16, /ALTER DEFAULT/);
+  before(v16, 'GRANT "app_owner" TO', "REASSIGN OWNED BY");
+  before(
+    v16,
+    "RDS / Aurora: the user running this script must be a member of the current owner",
+    "BEGIN;",
+  );
+  assert.match(v16, /-- Before CREATE, run SET ROLE app_owner;/);
+  const v14 = sql([shared({})], { platform: "postgres", version: 14 });
+  assert.match(v14, /GRANT "app_owner" TO "abc", "xyz";/);
+  assert.doesNotMatch(v14, /WITH INHERIT/);
+});
+test("shared owner group: REASSIGN can be switched off, defaults are optional", () => {
+  const off = sql([shared({ reassign: false, owners: [] })]);
+  assert.doesNotMatch(off, /REASSIGN OWNED BY/);
+  const defs = sql([shared({ defaults: true })]);
+  assert.match(
+    defs,
+    /ALTER DEFAULT PRIVILEGES FOR ROLE "abc", "xyz" IN SCHEMA "app"\n {2}GRANT ALL PRIVILEGES ON TABLES TO "app_owner";/,
+  );
+});
+test("shared owner group: clash check and input checks still apply", () => {
+  assert.throws(
+    () => sql([shared({}), loginOp("app_owner")]),
+    /"app_owner" is a NOLOGIN group in step 1 and a LOGIN role in step 2/,
+  );
+  assert.throws(
+    () => sql([shared({ sharers: ["app_owner"] })]),
+    /cannot also be one of the logins/,
+  );
+  assert.throws(
+    () => sql([shared({ ownerGroup: "abc" })]),
+    /must differ from the step 1 role/,
+  );
+  assert.throws(() => sql([shared({ owners: [] })]), /Name the current owner/);
+  assert.throws(
+    () => sql([shared({ who: "group" })]),
+    /needs a login or an existing role/,
+  );
+  assert.throws(
+    () => sql([shared({ owners: ["app_owner"] })]),
+    /cannot start from the owner group/,
+  );
+  assert.throws(
+    () => sql([shared({ sharers: ["rds_superuser"] })]),
+    /not pg_, rds or aurora/,
   );
 });

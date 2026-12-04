@@ -33,6 +33,11 @@ export const LEVELS = {
     title: "Owner",
     help: "ALL PRIVILEGES on the database, the schemas and every table, sequence and routine in them. Optionally take over the schemas.",
   },
+  shared: {
+    title: "Shared owner group",
+    tag: "New",
+    help: "Several logins own and manage the same objects: they share a NOLOGIN owner group, and existing objects can be moved to it so each login can ALTER or DROP them.",
+  },
   custom: {
     title: "Custom",
     help: "Tick the exact privileges per object type.",
@@ -142,6 +147,88 @@ export function levelGrants(level, custom = {}) {
   }
 }
 const RESERVED = /^(pg_|rds|aurora)/i;
+// Shared owner group: step 1's role plus the listed logins become members of a
+// NOLOGIN owner group. Existing objects of the current owners can be moved to
+// it with REASSIGN OWNED (phase 3, last: it is the part that changes owners).
+function expandShared(ctx, op, name) {
+  if (op.who === "group")
+    fail("Shared owner group needs a login or an existing role in step 1.");
+  const group = names([op.ownerGroup])[0];
+  if (RESERVED.test(group) || group === "PUBLIC")
+    fail(
+      "Choose an owner group name that does not start with pg_, rds or aurora.",
+    );
+  if (group === name) fail("The owner group must differ from the step 1 role.");
+  const sharers = names(op.sharers, true).filter((n) => n !== name);
+  if (sharers.includes(group))
+    fail("The owner group cannot also be one of the logins that share it.");
+  const reassign = op.reassign !== false;
+  const owners = names(op.owners, true);
+  if (reassign && !owners.length)
+    fail(
+      "Name the current owner role(s) whose objects move, or untick REASSIGN OWNED.",
+    );
+  if (owners.includes(group))
+    fail("REASSIGN OWNED cannot start from the owner group itself.");
+  for (const n of [...sharers, ...owners])
+    if (RESERVED.test(n) || n === "PUBLIC")
+      fail(
+        "Shared logins and current owners must be your own roles, not pg_, rds or aurora roles.",
+      );
+  const database = names([op.database])[0];
+  const schemas = names(op.schemas);
+  const types = op.defaultTypes ?? DEFAULT_TYPES;
+  if (!Array.isArray(types) || types.some((t) => !DEFAULT_TYPES.includes(t)))
+    fail("Invalid default-privilege object type.");
+  const parts = [];
+  const add = (phase, part) => parts.push({ ...part, phase });
+  add(
+    0,
+    op.who === "existing"
+      ? { kind: "require", roles: [name] }
+      : { kind: "group", group: name, login: true, password: op.password },
+  );
+  add(0, { kind: "group", group });
+  const others = [...new Set([...sharers, ...owners])].filter(
+    (n) => n !== name,
+  );
+  if (others.length) add(0, { kind: "require", roles: others });
+  const grant = { kind: "object", action: "grant", grantees: [group] };
+  add(1, {
+    ...grant,
+    object: "database",
+    targets: [database],
+    privileges: ["CONNECT"],
+  });
+  add(1, {
+    ...grant,
+    object: "schema",
+    targets: schemas,
+    privileges: ["USAGE", "CREATE"],
+  });
+  if (op.defaults) {
+    const creators = [...new Set([name, ...sharers, ...owners])];
+    for (const object of ["table", "sequence", "routine", "type"])
+      if (types.includes(object))
+        add(1, {
+          kind: "default",
+          action: "grant",
+          grantees: [group],
+          object,
+          privileges: ALL,
+          schemas,
+          creators,
+        });
+  }
+  add(2, {
+    kind: "membership",
+    roles: [group],
+    members: [name, ...sharers],
+    ...(ctx.version >= 16 ? { inherit: true, set: true } : {}),
+  });
+  if (reassign) add(3, { kind: "reassign", owners, to: group, database });
+  return parts;
+}
 export function expandRole(ctx, op) {
   if (!Object.hasOwn(WHO, op.who)) fail("Invalid role type.");
   const name = names([op.name])[0];
@@ -150,6 +237,7 @@ export function expandRole(ctx, op) {
   if (name === "PUBLIC") fail("PUBLIC cannot be used here.");
   if (op.who !== "login" && op.password !== undefined)
     fail("A password is accepted only for a new login user.");
+  if (op.level === "shared") return expandShared(ctx, op, name);
   const database = names([op.database])[0];
   const schemas = names(op.schemas);
   const groups = names(op.groups, true);
@@ -230,6 +318,10 @@ export function roleKinds(op) {
   if (op.kind === "profile") return [[names([op.group])[0], "group"]];
   if (op.kind === "role") {
     const out = names(op.groups, true).map((g) => [g, "group"]);
+    if (op.level === "shared") {
+      out.push([names([op.ownerGroup])[0], "group"]);
+      for (const n of names(op.sharers, true)) out.push([n, "login"]);
+    }
     if (op.who !== "existing")
       out.unshift([
         names([op.name])[0],
@@ -242,5 +334,7 @@ export function roleKinds(op) {
 export function roleTitle(op) {
   const name = String(op.name ?? "").trim();
   const groups = names(op.groups, true);
+  if (op.level === "shared")
+    return `${name} (${WHO[op.who]?.toLowerCase()}): Shared owner group ${String(op.ownerGroup ?? "").trim()} with ${[...new Set([name, ...names(op.sharers, true)])].join(", ")} on ${names(op.schemas, true).join(", ")} in ${String(op.database ?? "").trim()}${op.reassign !== false ? `; REASSIGN OWNED BY ${names(op.owners, true).join(", ")}` : "; no REASSIGN OWNED"}${op.defaults ? ", with default privileges" : ""}`;
   return `${name} (${WHO[op.who]?.toLowerCase() ?? "role"}): ${LEVELS[op.level]?.title ?? op.level} on ${names(op.schemas, true).join(", ")} in ${String(op.database ?? "").trim()}${op.defaults ? ", with default privileges" : ""}${groups.length ? `; joins ${groups.join(", ")}` : ""}`;
 }

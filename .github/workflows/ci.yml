@@ -44,6 +44,8 @@ jobs:
       - run: psql --version
       - name: Wizard fresh run + rerun
         run: node tests/wizard-postgres.js
+      - name: Shared owner group fresh run + rerun, ALTER / DROP / CREATE as the second login
+        run: node tests/shared-owner-postgres.js
       - name: Existing integration suite (PostgreSQL 17 syntax)
         if: matrix.pg == 17
         run: node tests/postgres.js

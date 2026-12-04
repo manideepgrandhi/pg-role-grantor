@@ -1,4 +1,4 @@
-const CACHE = "pg-role-grantor-v11";
+const CACHE = "pg-role-grantor-v12";
 const ASSETS = [
   "./",
   "./index.html",

@@ -411,6 +411,12 @@ function requireRoles(op) {
     .map((name) => roleCheck(name))
     .join("\n\n");
 }
+function reassignOwned(op, warnings) {
+  warnings.push(
+    "REASSIGN OWNED runs per database and moves every object the old owner owns in the connected database (all schemas, not only the chosen ones), and any database or tablespace it owns. Privileges granted to the old owner are not moved. Connect to the right database first.",
+  );
+  return `REASSIGN OWNED BY ${names(op.owners).map(identifier).join(", ")} TO ${identifier(op.to)};`;
+}
 function schemaOwner(op, warnings) {
   warnings.push(
     "ALTER SCHEMA ... OWNER TO needs the role running the script to be a member of the new owner (or a superuser). On RDS and Aurora, GRANT the role to your admin user first. Objects inside the schema keep their current owners.",
@@ -419,7 +425,7 @@ function schemaOwner(op, warnings) {
 }
 // Run phases: 0 = create or check roles, 1 = access, 2 = membership.
 // A stable sort keeps the plan order inside each phase.
-const PHASE = { group: 0, require: 0, membership: 2 };
+const PHASE = { group: 0, require: 0, membership: 2, reassign: 3 };
 export function generate(context, operations) {
   const ctx = { platform: context.platform, version: Number(context.version) };
   oneOf(ctx.platform, PLATFORMS, "platform");
@@ -439,6 +445,7 @@ export function generate(context, operations) {
     if (op.kind === "membership") return memberGrant(ctx, op, warnings);
     if (op.kind === "require") return requireRoles(op);
     if (op.kind === "schemaOwner") return schemaOwner(op, warnings);
+    if (op.kind === "reassign") return reassignOwned(op, warnings);
     return createRole(op, warnings);
   };
   const chunks = [];
@@ -461,6 +468,13 @@ export function generate(context, operations) {
         "Delegation allows recipients to grant privileges or membership to others.",
       );
     if (op.kind === "role") {
+      if (op.level === "shared") {
+        const group = String(op.ownerGroup ?? "").trim() || "the owner group";
+        warnings.unshift(
+          `RDS / Aurora: the user running this script must be a member of the current owner role(s), or REASSIGN OWNED and the grants fail with permission denied. GRANT those roles to your admin user first (with INHERIT and SET on PostgreSQL 16 and later). The admin also needs membership of ${group}: this script grants it to the logins you list, so an admin who is a member of one of them (for example the old owner) gets it through that login. rds_superuser is not a superuser.`,
+          `Before CREATE, run SET ROLE ${group}; so new objects are owned by the group. Objects a login creates without SET ROLE stay owned by that login: default privileges only give the group access to them, not ownership.`,
+        );
+      }
       if (op.level === "developer")
         warnings.push(
           "Developer: CREATE on a schema lets the role create objects that it then owns. It does not give access to tables other roles created; tick default privileges or add the role to a read-write group for that. TEMPORARY lets it create temporary tables in the database.",

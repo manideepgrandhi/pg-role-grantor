@@ -55,6 +55,19 @@ export const EXAMPLE_PLANS = {
   "wizard-login-write-groups.sql": [
     wizardRole({ level: "write", groups: ["app_readers"] }),
   ],
+  "wizard-shared-owner.sql": [
+    wizardRole({
+      who: "existing",
+      name: "abc",
+      password: undefined,
+      level: "shared",
+      schemas: ["app"],
+      ownerGroup: "app_owner",
+      sharers: ["xyz"],
+      owners: ["abc"],
+      reassign: true,
+    }),
+  ],
   "writer.sql": [
     {
       kind: "profile",
