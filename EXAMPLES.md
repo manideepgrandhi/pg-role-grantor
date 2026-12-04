@@ -148,6 +148,66 @@ GRANT "app_readers" TO "app_user" WITH ADMIN FALSE, INHERIT TRUE, SET FALSE;
 COMMIT;
 ```
 
+## Wizard: two logins share one owner group
+
+Objects in schema `app` are owned by the login `abc`, and `xyz` needs to ALTER and DROP them. PostgreSQL only lets the owner (or a member of the owning role) do that, so the objects move to a NOLOGIN group that both logins belong to.
+
+| Step             | Choice                                                                                                                                                                |
+| ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1. Who           | **Existing role**, `abc`                                                                                                                                              |
+| 2. What access   | **Shared owner group**, database `appdb`, schema `app`, owner group `app_owner`, logins that share it `xyz`, current owner `abc` (REASSIGN OWNED ticked, the default) |
+| 3. Add to groups | skip                                                                                                                                                                  |
+| 4. Review        | **Copy SQL** or **Download .sql**                                                                                                                                     |
+
+The script creates `app_owner` if missing, gives it CONNECT on the database and USAGE + CREATE on the schema, makes `abc` and `xyz` members, then moves everything `abc` owns to `app_owner`. On PostgreSQL 14 and 15 the membership is a plain `GRANT "app_owner" TO "abc", "xyz";`. Sample output for PostgreSQL 17 ([full file](examples/wizard-shared-owner.sql), header comments left out):
+
+```sql
+BEGIN;
+
+DO $grantor$
+BEGIN
+  IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = E'abc') THEN
+    RAISE EXCEPTION 'Required role does not exist';
+  END IF;
+END;
+$grantor$;
+
+DO $grantor$
+BEGIN
+  IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = E'app_owner') THEN
+    CREATE ROLE "app_owner" NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS INHERIT;
+  ELSIF EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = E'app_owner' AND (rolcanlogin OR rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls OR NOT rolinherit)) THEN
+    RAISE EXCEPTION 'Existing group role has incompatible attributes';
+  END IF;
+END;
+$grantor$;
+
+DO $grantor$
+BEGIN
+  IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = E'xyz') THEN
+    RAISE EXCEPTION 'Required role does not exist';
+  END IF;
+END;
+$grantor$;
+
+GRANT CONNECT ON DATABASE "appdb" TO "app_owner";
+
+GRANT USAGE, CREATE ON SCHEMA "app" TO "app_owner";
+
+GRANT "app_owner" TO "abc", "xyz" WITH INHERIT TRUE, SET TRUE;
+
+REASSIGN OWNED BY "abc" TO "app_owner";
+
+COMMIT;
+```
+
+Things to know before you run it:
+
+- `REASSIGN OWNED` runs per database. It moves **every** object `abc` owns in the connected database, in all schemas and not only `app`, and any database or tablespace `abc` owns. Privileges granted to `abc` are not moved. Connect to the right database first, or untick the box to only create the group and memberships.
+- Objects either login creates later are owned by that login unless it runs `SET ROLE app_owner;` first. Tick default privileges to give the group access to objects the logins create without `SET ROLE`; that gives access, not ownership.
+- On RDS and Aurora the user running the script is not a superuser. It must be a member of the current owner (`abc`) first (`GRANT abc TO admin_user` with INHERIT and SET on PostgreSQL 16 and later). Membership of `app_owner` then comes through the logins the script adds to it.
+- Rerunning is safe: the group is created only if missing, the memberships repeat harmlessly, and `REASSIGN OWNED` finds nothing left to move.
+
 ## Wizard: a name clash is stopped before you run anything
 
 In **Review**, select **Add another role to this script**. If the second role reuses `app_rw` as a login while the first made it a NOLOGIN group, the wizard shows this instead of SQL:

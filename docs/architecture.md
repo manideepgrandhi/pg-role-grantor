@@ -18,7 +18,7 @@ The wizard does not replace the operation plan; it feeds it. Each wizard role is
 
 - `src/catalog.js`: supported majors, object classes, permissions, and predefined roles.
 - `src/generator.js`: `generate(context, operations)` returns `{sql, warnings}` or throws an input error. It has no browser or database dependencies.
-- `src/wizard-plan.js`: wizard levels, `expandRole`, and the role kinds the clash check uses. No browser dependencies.
+- `src/wizard-plan.js`: wizard levels (including Shared owner group, which adds a `reassign` operation that runs last, after memberships), `expandRole`, and the role kinds the clash check uses. No browser dependencies.
 - `src/wizard.js`: the four-step wizard UI. `src/theme.js`: the light / dark / auto switch on the shared `mg-theme` key. `src/main.js` starts both.
 - `src/app.js`: the full builder under More: forms, plan state, preview, copy, and download.
 - `sw.js`: static application cache only. No form values enter the cache.

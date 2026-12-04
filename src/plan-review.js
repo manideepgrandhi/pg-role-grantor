@@ -140,6 +140,8 @@ export function describeOperation(ctx, op) {
   const list = (value) => names(value, true).join(", ");
   if (op.kind === "require")
     return `Check that role ${list(op.roles)} already exists; stop the script if it does not`;
+  if (op.kind === "reassign")
+    return `REASSIGN OWNED BY ${list(op.owners)} TO ${names([op.to])[0]} in the connected database ${op.database ? names([op.database])[0] : ""} (all schemas; also databases and tablespaces they own; privileges are not moved)`;
   if (op.kind === "schemaOwner")
     return `ALTER SCHEMA ${names([op.schema])[0]} OWNER TO ${names([op.owner])[0]} (objects inside keep their owners)`;
   if (op.kind === "group")

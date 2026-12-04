@@ -48,6 +48,10 @@ const blank = (keep = {}) => ({
     routine: [],
   },
   ownSchema: false,
+  ownerGroup: "",
+  sharers: [],
+  owners: [],
+  reassign: true,
   groups: [],
   createGroups: true,
 });
@@ -73,6 +77,14 @@ export function toOperation(c) {
     defaultTypes: c.defaultTypes,
     custom: c.custom,
     ownSchema: c.ownSchema,
+    ...(c.level === "shared"
+      ? {
+          ownerGroup: c.ownerGroup,
+          sharers: c.sharers,
+          owners: c.owners,
+          reassign: c.reassign,
+        }
+      : {}),
     groups: c.groups,
     createGroups: c.createGroups,
   };
@@ -102,6 +114,24 @@ function problems(c, step) {
   if (step === 2) {
     const p = nameProblem(c.database, "a database name");
     if (p) out.push(p);
+    if (c.level === "shared") {
+      if (c.who === "group")
+        out.push(
+          "Shared owner group needs a login or an existing role in step 1. Go back and change Who.",
+        );
+      const g = nameProblem(c.ownerGroup, "an owner group name");
+      if (g) out.push(g);
+      else if (c.ownerGroup.trim() === c.name.trim())
+        out.push("The owner group must differ from the step 1 role.");
+      else if (/^(pg_|rds|aurora)/i.test(c.ownerGroup.trim()))
+        out.push(
+          "Choose an owner group name that does not start with pg_, rds or aurora.",
+        );
+      if (c.reassign && !c.owners.length)
+        out.push(
+          "Add the current owner role(s) whose objects move, or untick REASSIGN OWNED.",
+        );
+    }
     if (!c.schemas.length) out.push("Add at least one schema.");
     if (
       c.level === "custom" &&
@@ -185,22 +215,33 @@ function stepAccess(c) {
       .join("");
   if (c.level === "owner")
     extra = `<div class="field"><label class="check"><input type="checkbox" id="wiz-own-schema"${c.ownSchema ? " checked" : ""}><span>Also make this role the owner of the schemas (ALTER SCHEMA … OWNER TO). Objects inside keep their current owners.</span></label></div>`;
+  if (c.level === "shared") {
+    const first = esc(c.name.trim() || "the step 1 role");
+    extra = `<div class="shared-box"><p class="warn-note" role="note"><strong>RDS / Aurora:</strong> the user running this script must be a member of the current owner role(s): GRANT them to your admin user first, or REASSIGN OWNED fails. Membership of the new group comes through the logins this script adds to it.</p>
+<div class="field"><label for="wiz-owner-group">Owner group name</label><input id="wiz-owner-group" value="${esc(c.ownerGroup)}" autocomplete="off" spellcheck="false" placeholder="app_owner" aria-describedby="wiz-owner-group-hint"><p class="hint" id="wiz-owner-group-hint">A NOLOGIN group, created if missing. Objects owned by it can be altered or dropped by every member.</p></div>
+${tagField("sharers", "Logins that share it", c.sharers, [], `${first} (step 1) is always a member. Add the other logins; they must already exist. Press Enter or Add.`, "xyz")}
+<div class="field"><label class="check"><input type="checkbox" id="wiz-reassign"${c.reassign ? " checked" : ""}><span>Move the current owner's existing objects to the group (REASSIGN OWNED BY … TO <span id="wiz-reassign-to">${esc(c.ownerGroup.trim() || "the group")}</span>)</span></label>
+<p class="hint">Runs per database: it moves <strong>all</strong> objects the listed roles own in the connected database, in every schema, not only the schemas above. It also moves databases or tablespaces they own. Privileges granted to them are not moved. Untick to only create the group and memberships.</p></div>
+${c.reassign ? tagField("owners", "Current owner(s) whose objects move", c.owners, c.name.trim() && !c.owners.includes(c.name.trim()) ? [c.name.trim()] : [], "Roles that own the objects today, for example abc. They must already exist, or be the step 1 role.", "abc") : ""}</div>`;
+  }
   const defaultsLabel =
-    c.level === "developer"
-      ? "Also give this role access to tables, sequences and functions that others create later (default privileges)"
-      : "Default privileges: give the same access on objects created later";
+    c.level === "shared"
+      ? "Default privileges: give the group full access to objects the logins create later without SET ROLE"
+      : c.level === "developer"
+        ? "Also give this role access to tables, sequences and functions that others create later (default privileges)"
+        : "Default privileges: give the same access on objects created later";
   return `<h2>What access?</h2><p class="description">Pick a preset. It applies to one database and the schemas you list.</p>
 <div class="pick-cards" role="group" aria-label="Access level">${cards(
     "level",
     Object.entries(LEVELS).map(([k, v]) => [k, v.title, v.help, v.tag]),
     c.level,
   )}</div>
-<div class="field-grid"><div class="field"><label for="wiz-database">Database</label><input id="wiz-database" value="${esc(c.database)}" autocomplete="off" spellcheck="false" placeholder="appdb" aria-describedby="wiz-database-hint"><p class="hint" id="wiz-database-hint">${c.level === "developer" ? "Gets CONNECT and TEMPORARY." : c.level === "owner" ? "Gets ALL PRIVILEGES (CONNECT, CREATE, TEMPORARY)." : "Gets CONNECT."} Run the script while connected to this database.</p></div><div></div></div>
+<div class="field-grid"><div class="field"><label for="wiz-database">Database</label><input id="wiz-database" value="${esc(c.database)}" autocomplete="off" spellcheck="false" placeholder="appdb" aria-describedby="wiz-database-hint"><p class="hint" id="wiz-database-hint">${c.level === "developer" ? "Gets CONNECT and TEMPORARY." : c.level === "owner" ? "Gets ALL PRIVILEGES (CONNECT, CREATE, TEMPORARY)." : c.level === "shared" ? "The owner group gets CONNECT, and USAGE + CREATE on the schemas below." : "Gets CONNECT."} Run the script while connected to this database.</p></div><div></div></div>
 ${tagField("schemas", "Schemas", c.schemas, ["sales", "public"], "Press Enter or Add. Comma-separated names work too.", "sales")}
 ${extra}
 <div class="field"><label class="check"><input type="checkbox" id="wiz-defaults"${c.defaults ? " checked" : ""}><span>${defaultsLabel}</span></label></div>
 <details class="field advanced" id="wiz-default-options"${c.creators.trim() || c.defaultTypes.length !== DEFAULT_TYPES.length ? " open" : ""}><summary>Default privileges options</summary>
-<div class="field"><label for="wiz-creators">Future object creators (optional)</label><input id="wiz-creators" value="${esc(c.creators)}" autocomplete="off" spellcheck="false" placeholder="app_owner" aria-describedby="wiz-creators-hint"><p class="hint" id="wiz-creators-hint">Blank = only objects created by the role that runs the script. Comma-separated.</p></div>
+${c.level === "shared" ? `<p class="hint">Creators are the step 1 role, the sharing logins and the current owners.</p>` : `<div class="field"><label for="wiz-creators">Future object creators (optional)</label><input id="wiz-creators" value="${esc(c.creators)}" autocomplete="off" spellcheck="false" placeholder="app_owner" aria-describedby="wiz-creators-hint"><p class="hint" id="wiz-creators-hint">Blank = only objects created by the role that runs the script. Comma-separated.</p></div>`}
 <fieldset class="field custom-group"><legend>Object types that get defaults</legend><div class="checks">${DEFAULT_TYPES.map(
     (t) =>
       `<label class="check"><input type="checkbox" data-deftype="${t}"${c.defaultTypes.includes(t) ? " checked" : ""}><span>${TYPE_LABEL[t]}</span></label>`,
@@ -344,6 +385,8 @@ export function initWizard() {
     } else if (t.dataset.level) {
       c.level = t.dataset.level;
       c.defaults = DEFAULTS_ON.includes(c.level);
+      if (c.level === "shared" && !c.owners.length && c.name.trim())
+        c.owners = [c.name.trim()];
       render();
     } else if (t.id === "wiz-regenerate") {
       c.password = generatePassword();
@@ -386,7 +429,7 @@ export function initWizard() {
     )
       return;
     e.preventDefault();
-    if (/^wiz-(schemas|groups)-in$/.test(id))
+    if (/^wiz-(schemas|groups|sharers|owners)-in$/.test(id))
       addTag(id.slice(4, -3), e.target.value);
     else tryAdvance(S.step + 1);
   });
@@ -397,7 +440,11 @@ export function initWizard() {
     else if (t.id === "wiz-password") c.password = t.value;
     else if (t.id === "wiz-database") c.database = t.value;
     else if (t.id === "wiz-creators") c.creators = t.value;
-    else return;
+    else if (t.id === "wiz-owner-group") {
+      c.ownerGroup = t.value;
+      const to = $("wiz-reassign-to");
+      if (to) to.textContent = t.value.trim() || "the group";
+    } else return;
     showMessage();
   });
   root.addEventListener("change", (e) => {
@@ -410,7 +457,10 @@ export function initWizard() {
     };
     if (t.id === "wiz-defaults") c.defaults = t.checked;
     else if (t.id === "wiz-own-schema") c.ownSchema = t.checked;
-    else if (t.id === "wiz-create-groups") c.createGroups = t.checked;
+    else if (t.id === "wiz-reassign") {
+      c.reassign = t.checked;
+      render();
+    } else if (t.id === "wiz-create-groups") c.createGroups = t.checked;
     else if (t.dataset.custom)
       toggle(c.custom[t.dataset.custom], t.value, t.checked);
     else if (t.dataset.deftype)
