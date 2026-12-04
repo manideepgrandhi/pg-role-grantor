@@ -1,0 +1,327 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { generate, checkClashes } from "../src/generator.js";
+import { generateVerification } from "../src/verification.js";
+import { summarize } from "../src/plan-review.js";
+import { expandRole, levelGrants, LEVELS } from "../src/wizard-plan.js";
+const ctx = { platform: "postgres", version: 17 };
+const sql = (ops, c = ctx) => generate(c, ops).sql;
+const role = (extra) => ({
+  kind: "role",
+  who: "login",
+  name: "app_user",
+  password: "Secret_123",
+  level: "read",
+  database: "appdb",
+  schemas: ["sales"],
+  defaults: false,
+  ...extra,
+});
+const profile = (extra) => ({
+  kind: "profile",
+  profile: "writer",
+  group: "app_rw",
+  database: "appdb",
+  schemas: ["sales"],
+  ...extra,
+});
+const loginOp = (name) => ({
+  kind: "group",
+  group: name,
+  login: true,
+  password: "x",
+});
+const CLASH =
+  /"app_rw" is a LOGIN role in step 1 and a NOLOGIN group in step 2\. A role cannot be both\. Use a different name for one of them\./;
+const before = (text, a, b) => {
+  assert.ok(text.includes(a), `missing ${a}`);
+  assert.ok(text.includes(b), `missing ${b}`);
+  assert.ok(text.indexOf(a) < text.indexOf(b), `${a} should come before ${b}`);
+};
+
+// The bug cases from the investigation (case numbers match the report).
+test("case 2: Create role WITH LOGIN + Access setup with the same name is a clear clash, not a run-time error", () => {
+  assert.throws(() => sql([loginOp("app_rw"), profile()]), CLASH);
+});
+test("case 4: Access setup then Create role WITH LOGIN with the same name is a clash", () => {
+  assert.throws(
+    () => sql([profile(), loginOp("app_rw")]),
+    /"app_rw" is a NOLOGIN group in step 1 and a LOGIN role in step 2/,
+  );
+});
+test("case 5: Create role NOLOGIN and Create role WITH LOGIN with the same name is a clash", () => {
+  assert.throws(
+    () => sql([{ kind: "group", group: "app_rw" }, loginOp("app_rw")]),
+    /"app_rw" is a NOLOGIN group in step 1 and a LOGIN role in step 2/,
+  );
+});
+test("case 7: a member created later in the plan is created before the access setup checks it", () => {
+  const text = sql([profile({ members: ["app_user"] }), loginOp("app_user")]);
+  before(text, 'CREATE ROLE "app_user" LOGIN', "Required role does not exist");
+  before(text, 'CREATE ROLE "app_user" LOGIN', 'GRANT "app_rw" TO "app_user"');
+  assert.match(text, /-- Run order: roles are created or checked first/);
+});
+test("cases 1, 3 and 6 keep working: same-name NOLOGIN group, login member, membership step", () => {
+  const one = sql([{ kind: "group", group: "app_rw" }, profile()]);
+  assert.equal(one.match(/CREATE ROLE "app_rw" NOLOGIN/g).length, 2);
+  assert.doesNotMatch(one, /Run order/);
+  const three = sql([loginOp("app_user"), profile({ members: ["app_user"] })]);
+  before(three, 'CREATE ROLE "app_user" LOGIN', 'GRANT "app_rw" TO "app_user"');
+  const six = sql([
+    { kind: "group", group: "app_rw" },
+    profile(),
+    { kind: "membership", roles: ["app_rw"], members: ["postgres"] },
+  ]);
+  assert.match(six, /GRANT "app_rw" TO "postgres"/);
+});
+test("a plan without role steps is byte-for-byte unchanged in order", () => {
+  const ops = [
+    {
+      kind: "object",
+      object: "schema",
+      targets: "s",
+      privileges: ["USAGE"],
+      grantees: "a",
+    },
+    {
+      kind: "object",
+      object: "database",
+      targets: "d",
+      privileges: ["CONNECT"],
+      grantees: "a",
+    },
+  ];
+  const text = sql(ops);
+  before(text, 'ON SCHEMA "s"', 'ON DATABASE "d"');
+  assert.doesNotMatch(text, /Run order/);
+});
+
+// The wizard's role operation.
+test("wizard: new login + Developer grants straight to the login in one run", () => {
+  const text = sql([role({ level: "developer" })]);
+  assert.match(
+    text,
+    /CREATE ROLE "app_user" LOGIN PASSWORD E'Secret_123' NOSUPERUSER/,
+  );
+  assert.match(
+    text,
+    /RAISE EXCEPTION 'Existing login role has incompatible attributes'/,
+  );
+  assert.doesNotMatch(text, /Existing group role/);
+  assert.match(
+    text,
+    /GRANT CONNECT, TEMPORARY ON DATABASE "appdb" TO "app_user";/,
+  );
+  assert.match(text, /GRANT USAGE, CREATE ON SCHEMA "sales" TO "app_user";/);
+  assert.doesNotMatch(text, /ALL TABLES|ALTER DEFAULT/);
+  assert.match(text, /-- WARNING: This script contains a login password/);
+  assert.match(
+    text,
+    /-- Developer: CREATE on a schema lets the role create objects/,
+  );
+  before(text, "CREATE ROLE", "GRANT CONNECT");
+});
+test("wizard: Developer default privileges are optional and follow the chosen types and creators", () => {
+  const text = sql([
+    role({
+      level: "developer",
+      defaults: true,
+      creators: ["app_owner"],
+      defaultTypes: ["table", "sequence"],
+    }),
+  ]);
+  assert.match(
+    text,
+    /ALTER DEFAULT PRIVILEGES FOR ROLE "app_owner" IN SCHEMA "sales"\n  GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON TABLES TO "app_user";/,
+  );
+  assert.match(text, /GRANT SELECT, USAGE ON SEQUENCES TO "app_user";/);
+  assert.doesNotMatch(text, /ON FUNCTIONS TO|ON TYPES TO/);
+});
+test("wizard presets: read, write, execute, owner and custom generate the documented grants", () => {
+  const read = sql([
+    role({ who: "group", password: undefined, name: "app_ro", defaults: true }),
+  ]);
+  assert.match(read, /CREATE ROLE "app_ro" NOLOGIN/);
+  assert.match(
+    read,
+    /GRANT SELECT ON ALL TABLES IN SCHEMA "sales" TO "app_ro";/,
+  );
+  assert.match(
+    read,
+    /GRANT SELECT, USAGE ON ALL SEQUENCES IN SCHEMA "sales" TO "app_ro";/,
+  );
+  assert.match(
+    read,
+    /GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA "sales" TO "app_ro";/,
+  );
+  assert.match(read, /GRANT USAGE ON TYPES TO "app_ro";/);
+  assert.doesNotMatch(read, /INSERT/);
+  const write = sql([role({ level: "write" })]);
+  assert.match(
+    write,
+    /GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA "sales"/,
+  );
+  const exec = sql([
+    role({
+      who: "existing",
+      password: undefined,
+      level: "execute",
+      defaults: true,
+    }),
+  ]);
+  assert.match(exec, /RAISE EXCEPTION 'Required role does not exist'/);
+  assert.doesNotMatch(exec, /CREATE ROLE/);
+  assert.match(
+    exec,
+    /GRANT EXECUTE ON ALL ROUTINES IN SCHEMA "sales" TO "app_user";/,
+  );
+  assert.match(exec, /GRANT EXECUTE ON FUNCTIONS TO "app_user";/);
+  assert.doesNotMatch(exec, /ON ALL TABLES/);
+  const owner = sql([role({ level: "owner", ownSchema: true })]);
+  assert.match(owner, /GRANT ALL PRIVILEGES ON DATABASE "appdb"/);
+  assert.match(owner, /GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA "sales"/);
+  assert.match(owner, /ALTER SCHEMA "sales" OWNER TO "app_user";/);
+  assert.match(
+    owner,
+    /ALTER SCHEMA \.\.\. OWNER TO needs the role running the script/,
+  );
+  assert.doesNotMatch(sql([role({ level: "owner" })]), /OWNER TO "app_user"/);
+  const custom = sql([
+    role({
+      level: "custom",
+      custom: { schema: ["USAGE"], table: ["SELECT", "REFERENCES"] },
+    }),
+  ]);
+  assert.match(custom, /GRANT USAGE ON SCHEMA "sales"/);
+  assert.match(
+    custom,
+    /GRANT SELECT, REFERENCES ON ALL TABLES IN SCHEMA "sales"/,
+  );
+  assert.doesNotMatch(custom, /ON DATABASE/);
+  assert.deepEqual(Object.keys(LEVELS), [
+    "read",
+    "write",
+    "execute",
+    "developer",
+    "owner",
+    "custom",
+  ]);
+  assert.deepEqual(levelGrants("developer").database, ["CONNECT", "TEMPORARY"]);
+  assert.deepEqual(levelGrants("developer").schema, ["USAGE", "CREATE"]);
+});
+test("wizard: groups are created first, joined last, with PG16+ membership options only on 16+", () => {
+  const ops = [role({ level: "write", groups: ["app_rw", "app_readers"] })];
+  const v17 = sql(ops);
+  before(v17, 'CREATE ROLE "app_rw" NOLOGIN', "GRANT CONNECT");
+  before(
+    v17,
+    "GRANT SELECT, INSERT",
+    'GRANT "app_rw", "app_readers" TO "app_user" WITH ADMIN FALSE, INHERIT TRUE, SET FALSE;',
+  );
+  const v14 = sql(ops, { platform: "postgres", version: 14 });
+  assert.match(v14, /GRANT "app_rw", "app_readers" TO "app_user";/);
+  const strict = sql([role({ groups: ["app_rw"], createGroups: false })]);
+  assert.doesNotMatch(strict, /CREATE ROLE "app_rw"/);
+  assert.equal(strict.match(/Required role does not exist/g).length, 1);
+});
+test("wizard: several roles run in fixed order: all roles, then all access, then all memberships", () => {
+  const text = sql([
+    role({ who: "group", password: undefined, name: "app_rw", level: "write" }),
+    role({ level: "developer", groups: ["app_rw"] }),
+  ]);
+  before(text, 'CREATE ROLE "app_user" LOGIN', "GRANT SELECT, INSERT");
+  before(
+    text,
+    'ON SCHEMA "sales" TO "app_user"',
+    'GRANT "app_rw" TO "app_user"',
+  );
+  assert.match(text, /Run order: roles are created or checked first/);
+});
+test("wizard: clash between a login and a group of the same name, in any combination", () => {
+  assert.throws(
+    () =>
+      sql([
+        role({ name: "app_rw" }),
+        role({ who: "group", password: undefined, name: "app_rw" }),
+      ]),
+    CLASH,
+  );
+  assert.throws(
+    () => sql([loginOp("app_rw"), role({ groups: ["app_rw"] })]),
+    CLASH,
+  );
+  assert.throws(() => sql([role({ name: "app_rw" }), profile()]), CLASH);
+  assert.throws(
+    () => checkClashes([role({ name: "app_rw" }), profile()]),
+    CLASH,
+  );
+  // An existing role has no type to clash with.
+  assert.doesNotThrow(() =>
+    sql([
+      role({ who: "existing", password: undefined, name: "app_rw" }),
+      profile(),
+    ]),
+  );
+});
+test("wizard: input checks fail closed", () => {
+  const bad = [
+    [{ groups: ["app_user"] }, /cannot join itself/],
+    [{ name: "pg_monitor" }, /does not start with pg_, rds or aurora/],
+    [{ who: "group" }, /password is accepted only for a new login user/],
+    [{ level: "custom", custom: {} }, /Tick at least one Custom privilege/],
+    [
+      { level: "custom", custom: { table: ["DROP"] } },
+      /DROP is not a Custom table privilege/,
+    ],
+    [{ level: "superuser" }, /Invalid access level/],
+    [{ who: "admin" }, /Invalid role type/],
+    [{ schemas: [] }, /Enter at least one name/],
+    [{ groups: ["rds_superuser"] }, /Membership under More/],
+    [
+      { defaults: true, defaultTypes: ["schema"] },
+      /Invalid default-privilege object type/,
+    ],
+  ];
+  for (const [extra, message] of bad)
+    assert.throws(() => sql([role(extra)]), message);
+});
+test("wizard: verification and plan review understand role steps", () => {
+  const ops = [
+    role({
+      who: "existing",
+      password: undefined,
+      level: "owner",
+      ownSchema: true,
+      groups: ["app_rw"],
+    }),
+  ];
+  const v = generateVerification(ctx, ops).sql;
+  assert.match(v, /ROLE_EXISTS/);
+  assert.match(v, /requested_owner/);
+  assert.doesNotMatch(v, /Secret_123/);
+  const [summary] = summarize(ctx, ops);
+  assert.equal(
+    summary.title,
+    "app_user (existing role): Owner on sales in appdb; joins app_rw",
+  );
+  assert.ok(
+    summary.details.some((d) =>
+      d.startsWith("Check that role app_user already exists"),
+    ),
+  );
+  assert.ok(
+    summary.details.some((d) =>
+      d.startsWith("ALTER SCHEMA sales OWNER TO app_user"),
+    ),
+  );
+  const login = generateVerification(ctx, [role({})]).sql;
+  assert.doesNotMatch(login, /Secret_123/);
+  assert.match(login, /Passwords are never read/);
+  // Phases: 0 = the role, 1 = database, schema and three object grants.
+  assert.equal(
+    expandRole(ctx, role({}))
+      .map((p) => p.phase)
+      .join(""),
+    "011111",
+  );
+});

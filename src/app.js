@@ -13,6 +13,7 @@ import { summarize } from "./plan-review.js";
 import { generateVerification } from "./verification.js";
 import { names } from "./sql-input.js";
 import { generatePassword, PASSWORD_LENGTH } from "./password.js";
+import { highlight } from "./highlight.js";
 const $ = (id) => document.getElementById(id);
 const context = () => ({
   platform: $("platform").value,
@@ -528,27 +529,6 @@ function title(op) {
   if (op.kind === "membership")
     return `${op.action === "revoke" ? "Revoke" : "Grant"} membership · ${Array.isArray(op.roles) ? op.roles.join(", ") : op.roles}`;
   return `${op.kind === "default" ? "Future" : "Existing"} ${(op.objects ?? [op.object]).join(" + ")} · ${op.action === "revoke" ? "REVOKE" : "GRANT"} ${op.privileges.join(", ")}`;
-}
-function highlight(sql) {
-  return sql
-    .split("\n")
-    .map((line) => {
-      if (line.startsWith("--"))
-        return `<span class="sql-comment">${esc(line)}</span>`;
-      const tokens =
-        /("(?:[^"]|"")*"|E?'(?:[^']|'')*'|\b(?:BEGIN|COMMIT|GRANT|REVOKE|ALTER|DEFAULT|PRIVILEGES|FOR|ROLE|IN|SCHEMA|TABLES|SEQUENCES|FUNCTIONS|TYPES|TO|FROM|ON|WITH|OPTION|SELECT|INSERT|UPDATE|DELETE|TRUNCATE|USAGE|EXECUTE|CONNECT|CREATE|NOLOGIN|LOGIN|PASSWORD|DO|END|IF|THEN|ELSIF|NOT|EXISTS|TRUE|FALSE|ADMIN|INHERIT|SET)\b)/g;
-      let out = "",
-        last = 0;
-      for (const m of line.matchAll(tokens)) {
-        out += esc(line.slice(last, m.index));
-        out += m[0].startsWith('"')
-          ? esc(m[0])
-          : `<span class="${m[0].includes("'") ? "sql-string" : "sql-keyword"}">${esc(m[0])}</span>`;
-        last = m.index + m[0].length;
-      }
-      return out + esc(line.slice(last));
-    })
-    .join("\n");
 }
 function planItem(op, i, review) {
   const li = document.createElement("li"),

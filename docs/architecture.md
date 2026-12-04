@@ -8,11 +8,19 @@ A small operation builder with a script plan keeps each operation separate. Each
 
 The second design is the implementation. It supports a reader/writer setup in one step and separate grants, defaults, and memberships in the same downloaded script.
 
+## v11: the wizard on top of the operation plan
+
+The wizard does not replace the operation plan; it feeds it. Each wizard role is one plain-data operation, `{ kind: "role", who, name, level, database, schemas, defaults, groups, ... }`. `src/wizard-plan.js` expands it into ordinary operations (create or require the role, object grants, default privileges, optional `ALTER SCHEMA ... OWNER TO`, membership), each tagged with a run phase. The generator emits phase 0 (roles), then 1 (access), then 2 (membership), with a stable sort, so plan order is kept inside a phase. Classic `group` steps are phase 0 and `membership` steps phase 2. The same expansion feeds the plan review and the verification SQL.
+
+`checkClashes` runs over the whole plan. One name used as a LOGIN role in one step and as a NOLOGIN group in another is refused with a message, instead of reaching the DO-block check at run time.
+
 ## Module boundaries
 
 - `src/catalog.js`: supported majors, object classes, permissions, and predefined roles.
 - `src/generator.js`: `generate(context, operations)` returns `{sql, warnings}` or throws an input error. It has no browser or database dependencies.
-- `src/app.js`: forms, plan state, preview, copy, and download.
+- `src/wizard-plan.js`: wizard levels, `expandRole`, and the role kinds the clash check uses. No browser dependencies.
+- `src/wizard.js`: the four-step wizard UI. `src/theme.js`: the light / dark / auto switch on the shared `mg-theme` key. `src/main.js` starts both.
+- `src/app.js`: the full builder under More: forms, plan state, preview, copy, and download.
 - `sw.js`: static application cache only. No form values enter the cache.
 
 The UI never accepts SQL fragments. Identifiers are quoted. Routine argument types use a restricted type grammar, not raw expressions. Grant targets and keywords come from the catalog. A version switch revalidates every operation rather than relabeling stale SQL.
@@ -25,7 +33,7 @@ The UI never accepts SQL fragments. Identifiers are quoted. Routine argument typ
 - [x] Implement: catalog, generator, UI, and documentation.
 - [x] Verify: unit, PostgreSQL, desktop, mobile, and offline checks.
 
-Ownership transfer, role attribute administration, RLS policy editing, AWS IAM, and database execution are outside this app. They are not object GRANT privileges.
+Ownership transfer (apart from the wizard Owner level's optional schema takeover), role attribute administration, RLS policy editing, AWS IAM, and database execution are outside this app. They are not object GRANT privileges.
 
 ## FDW extension of the design
 

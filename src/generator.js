@@ -8,6 +8,7 @@ import {
 } from "./sql-input.js";
 export { identifier, names, qualified, argumentType } from "./sql-input.js";
 import { fdwSetup } from "./fdw.js";
+import { expandRole, roleKinds } from "./wizard-plan.js";
 import { catalog, predefined, PLATFORMS, GENERAL_WARNINGS } from "./catalog.js";
 const fail = (message) => {
   throw new Error(message);
@@ -388,6 +389,37 @@ function profile(ctx, op, warnings) {
   );
   return statements.join("\n\n");
 }
+// Role-type labels for the plan-level clash check.
+const KIND_LABEL = { login: "LOGIN role", group: "NOLOGIN group" };
+// One name cannot be a LOGIN role in one step and a NOLOGIN group in another.
+// Without this check the script fails at run time with "incompatible attributes".
+export function checkClashes(operations) {
+  const seen = new Map();
+  operations.forEach((op, index) => {
+    for (const [name, kind] of roleKinds(op)) {
+      const prev = seen.get(name);
+      if (prev && prev.kind !== kind)
+        fail(
+          `"${name}" is a ${KIND_LABEL[prev.kind]} in step ${prev.step} and a ${KIND_LABEL[kind]} in step ${index + 1}. A role cannot be both. Use a different name for one of them. To create a login and give it access in one run, use the wizard's New login user.`,
+        );
+      if (!prev) seen.set(name, { kind, step: index + 1 });
+    }
+  });
+}
+function requireRoles(op) {
+  return names(op.roles)
+    .map((name) => roleCheck(name))
+    .join("\n\n");
+}
+function schemaOwner(op, warnings) {
+  warnings.push(
+    "ALTER SCHEMA ... OWNER TO needs the role running the script to be a member of the new owner (or a superuser). On RDS and Aurora, GRANT the role to your admin user first. Objects inside the schema keep their current owners.",
+  );
+  return `ALTER SCHEMA ${identifier(op.schema)} OWNER TO ${identifier(op.owner)};`;
+}
+// Run phases: 0 = create or check roles, 1 = access, 2 = membership.
+// A stable sort keeps the plan order inside each phase.
+const PHASE = { group: 0, require: 0, membership: 2 };
 export function generate(context, operations) {
   const ctx = { platform: context.platform, version: Number(context.version) };
   oneOf(ctx.platform, PLATFORMS, "platform");
@@ -400,10 +432,20 @@ export function generate(context, operations) {
     );
   const guards = [];
   const fdwServers = new Set();
-  const chunks = operations.map((op, index) => {
+  const one = (op) => {
+    if (op.kind === "profile") return profile(ctx, op, warnings);
+    if (op.kind === "object") return objectGrant(ctx, op, warnings);
+    if (op.kind === "default") return defaultGrant(ctx, op, warnings);
+    if (op.kind === "membership") return memberGrant(ctx, op, warnings);
+    if (op.kind === "require") return requireRoles(op);
+    if (op.kind === "schemaOwner") return schemaOwner(op, warnings);
+    return createRole(op, warnings);
+  };
+  const chunks = [];
+  operations.forEach((op, index) => {
     oneOf(
       op.kind,
-      ["profile", "object", "default", "membership", "group", "fdw"],
+      ["profile", "object", "default", "membership", "group", "fdw", "role"],
       "operation",
     );
     if (op.behavior === "CASCADE")
@@ -418,6 +460,15 @@ export function generate(context, operations) {
       warnings.push(
         "Delegation allows recipients to grant privileges or membership to others.",
       );
+    if (op.kind === "role") {
+      if (op.level === "developer")
+        warnings.push(
+          "Developer: CREATE on a schema lets the role create objects that it then owns. It does not give access to tables other roles created; tick default privileges or add the role to a read-write group for that. TEMPORARY lets it create temporary tables in the database.",
+        );
+      for (const { phase, ...part } of expandRole(ctx, op))
+        chunks.push({ phase, sql: one(part) });
+      return;
+    }
     // Fail closed: only Create role WITH LOGIN may carry a password.
     if (op.kind !== "fdw" && op.kind !== "group" && op.login !== undefined)
       fail("WITH LOGIN is only available for Create role.");
@@ -434,17 +485,27 @@ export function generate(context, operations) {
       const fdw = fdwSetup(ctx, op, index + 1);
       guards.push(fdw.guard);
       warnings.push(...fdw.warnings);
-      return fdw.sql;
+      chunks.push({ phase: 1, sql: fdw.sql });
+      return;
     }
-    if (op.kind === "profile") return profile(ctx, op, warnings);
-    if (op.kind === "object") return objectGrant(ctx, op, warnings);
-    if (op.kind === "default") return defaultGrant(ctx, op, warnings);
-    if (op.kind === "membership") return memberGrant(ctx, op, warnings);
-    return createRole(op, warnings);
+    chunks.push({ phase: PHASE[op.kind] ?? 1, sql: one(op) });
   });
-  if (operations.some((op) => op.kind === "group" && op.login === true))
+  checkClashes(operations);
+  const reordered = chunks.some((c, i) => i && c.phase < chunks[i - 1].phase);
+  chunks.sort((a, b) => a.phase - b.phase);
+  if (
+    operations.some(
+      (op) =>
+        (op.kind === "group" && op.login === true) ||
+        (op.kind === "role" && op.who === "login"),
+    )
+  )
     warnings.unshift(
       "WARNING: This script contains a login password. Statement logs, client history, and this file itself can expose it. Keep the file private and delete it after use.",
+    );
+  if (reordered)
+    warnings.push(
+      "Run order: roles are created or checked first, then access is granted, then group memberships, whatever order the steps were added in.",
     );
   const uniqueWarnings = [...new Set(warnings)];
   const header = `-- PG role grantor | ${ctx.platform === "aurora" ? "Aurora PostgreSQL" : "PostgreSQL"} ${ctx.version}\n-- Generated locally. Review permissions, target database, and execution output.\n-- This app makes no connection, executes nothing, and stores no credentials.\n`;
@@ -454,7 +515,9 @@ export function generate(context, operations) {
       uniqueWarnings.map((w) => "-- " + w).join("\n") +
       "\n\n" +
       (chunks.length
-        ? "BEGIN;\n\n" + [...guards, ...chunks].join("\n\n") + "\n\nCOMMIT;\n"
+        ? "BEGIN;\n\n" +
+          [...guards, ...chunks.map((c) => c.sql)].join("\n\n") +
+          "\n\nCOMMIT;\n"
         : "-- Add an operation to build your script.\n"),
     warnings: uniqueWarnings,
   };

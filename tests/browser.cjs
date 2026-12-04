@@ -3,7 +3,8 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 (async () => {
-  const url = process.env.SITE_URL || "http://127.0.0.1:8086/";
+  // The full builder lives under More; #more opens it on load.
+  const url = (process.env.SITE_URL || "http://127.0.0.1:8086/") + "#more";
   const artifacts =
     process.env.ARTIFACTS || "/workspace/pg-role-grantor-artifacts";
   fs.mkdirSync(artifacts, { recursive: true });
@@ -292,7 +293,7 @@ const path = require("node:path");
     );
     check(
       await page.evaluate(async () =>
-        (await caches.keys()).includes("pg-role-grantor-v10"),
+        (await caches.keys()).includes("pg-role-grantor-v11"),
       ),
     );
     await page.setOfflineMode(true);

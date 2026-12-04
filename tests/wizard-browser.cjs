@@ -1,0 +1,304 @@
+// Browser checks for the four-step role wizard, the clash message, the theme
+// switch and the collapsed More section. Uses the system Chrome.
+const puppeteer = require("puppeteer-core");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+(async () => {
+  const url = process.env.SITE_URL || "http://127.0.0.1:8086/";
+  const artifacts =
+    process.env.ARTIFACTS || "/workspace/pg-role-grantor-artifacts";
+  fs.mkdirSync(artifacts, { recursive: true });
+  const browser = await puppeteer.launch({
+    executablePath: process.env.CHROME_BIN || "/usr/bin/google-chrome",
+    headless: true,
+    args: ["--no-sandbox"],
+  });
+  let checks = 0;
+  const check = (a, b = true) => {
+    assert.deepEqual(a, b);
+    checks++;
+  };
+  try {
+    const page = await browser.newPage();
+    await page.setViewport({ width: 1280, height: 1000, deviceScaleFactor: 1 });
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(String(e)));
+    page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
+    const external = [];
+    page.on("request", (r) => {
+      if (/^https?:/.test(r.url()) && !r.url().startsWith(new URL(url).origin))
+        external.push(r.url());
+    });
+    await browser
+      .defaultBrowserContext()
+      .overridePermissions(new URL(url).origin, [
+        "clipboard-read",
+        "clipboard-sanitized-write",
+      ]);
+    await page.goto(url, { waitUntil: "networkidle0" });
+    await page.evaluate(() => localStorage.removeItem("mg-theme"));
+    await page.reload({ waitUntil: "networkidle0" });
+    const text = (sel) => page.$eval(sel, (e) => e.textContent);
+    const visible = (sel) =>
+      page.$eval(sel, (e) => e.checkVisibility()).catch(() => false);
+    const type = async (sel, value) => {
+      await page.$eval(sel, (e) => {
+        e.value = "";
+        e.focus();
+      });
+      await page.type(sel, value);
+    };
+    const tag = async (key, value) => {
+      await type(`#wiz-${key}-in`, value);
+      await page.keyboard.press("Enter");
+    };
+    const next = () => page.click("#wiz-next");
+    const sql = () => text("#wiz-sql-code");
+    const step = () => text(".wiz-steps [aria-current=step]");
+
+    // Layout: wizard first, More collapsed, full builder inside it.
+    check(await text("h1"), "Build a permission script");
+    check(await page.$eval("#more", (e) => e.open), false);
+    check(await visible("#operation"), false);
+    check(
+      await page.$eval("#more", (e) =>
+        e.contains(document.querySelector("#operation-form")),
+      ),
+      true,
+    );
+    check(
+      await page.$eval("#more", (e) =>
+        e.contains(document.querySelector("#verification")),
+      ),
+      true,
+    );
+    check(
+      await page.$eval("#more", (e) =>
+        e.contains(document.querySelector("#coverage")),
+      ),
+      true,
+    );
+    check(
+      await page.$$eval(".wiz-steps button", (els) =>
+        els.map((e) => e.textContent.replace(/^\d|✓/, "")),
+      ),
+      ["Who", "What access", "Add to groups", "Review"],
+    );
+    check((await step()).includes("Who"), true);
+    check(
+      await page.$eval("[data-who=login]", (e) =>
+        e.getAttribute("aria-pressed"),
+      ),
+      "true",
+    );
+    check((await page.$eval("#wiz-password", (e) => e.value)).length, 16);
+
+    // Step 1 validation: an empty name blocks Next with a message.
+    await next();
+    check(await visible("#wiz-message"), true);
+    check((await text("#wiz-message")).includes("Enter a role name"), true);
+    check((await step()).includes("Who"), true);
+
+    // Main path: new login app_user + Developer on sales in appdb.
+    await type("#wiz-name", "app_user");
+    await type("#wiz-password", "Demo_Pass_123");
+    await page.keyboard.press("Enter");
+    check((await step()).includes("What access"), true);
+    check(
+      await page.$$eval("[data-level]", (els) =>
+        els.map((e) => e.dataset.level),
+      ),
+      ["read", "write", "execute", "developer", "owner", "custom"],
+    );
+    check((await text("[data-level=developer]")).includes("New"), true);
+    await page.click("[data-level=developer]");
+    check(await page.$eval("#wiz-defaults", (e) => e.checked), false);
+    await next();
+    check((await text("#wiz-message")).includes("Enter a database name"), true);
+    check(
+      (await text("#wiz-message")).includes("Add at least one schema"),
+      true,
+    );
+    await type("#wiz-database", "appdb");
+    await tag("schemas", "sales");
+    check(
+      await page.$$eval("#wiz-schemas-chips .chip:not(.suggestion)", (els) =>
+        els.map((e) => e.firstChild.textContent),
+      ),
+      ["sales"],
+    );
+    await next();
+    check((await step()).includes("Add to groups"), true);
+    check(await text("#wiz-next"), "Review SQL →");
+    await next();
+    check((await step()).includes("Review"), true);
+    let out = await sql();
+    check(
+      out.includes(`CREATE ROLE "app_user" LOGIN PASSWORD E'Demo_Pass_123'`),
+      true,
+    );
+    check(
+      out.includes(
+        'GRANT CONNECT, TEMPORARY ON DATABASE "appdb" TO "app_user";',
+      ),
+      true,
+    );
+    check(
+      out.includes('GRANT USAGE, CREATE ON SCHEMA "sales" TO "app_user";'),
+      true,
+    );
+    check(out.includes("Existing group role"), false);
+    check(out.indexOf("CREATE ROLE") < out.indexOf("GRANT CONNECT"), true);
+    check(
+      (await text("#wiz-roles")).includes(
+        "app_user (new login user): Developer / create objects on sales in appdb",
+      ),
+      true,
+    );
+    check(
+      (await page.$eval("#wiz-verify-code", (e) => e.textContent)).includes(
+        "Demo_Pass_123",
+      ),
+      false,
+    );
+    await page.click("#wiz-copy");
+    check(await page.evaluate(() => navigator.clipboard.readText()), out);
+    check(await text("#wiz-status"), "Setup SQL copied to clipboard.");
+    await page.screenshot({
+      path: path.join(artifacts, "wizard-review.png"),
+      fullPage: true,
+    });
+
+    // Version switch on Review regenerates (PG14 membership syntax etc.).
+    await page.click("[data-go='3']");
+    await tag("groups", "app_rw");
+    await next();
+    check(
+      (await sql()).includes(
+        'GRANT "app_rw" TO "app_user" WITH ADMIN FALSE, INHERIT TRUE, SET FALSE;',
+      ),
+      true,
+    );
+    await page.select("#version", "14");
+    check((await sql()).includes('GRANT "app_rw" TO "app_user";'), true);
+    check((await sql()).includes("PostgreSQL 14"), true);
+    await page.select("#version", "17");
+
+    // Clash: add a second role that reuses a name as a login vs a group.
+    await page.click("#wiz-add-role");
+    check((await step()).includes("Who"), true);
+    await page.click("[data-who=login]");
+    await type("#wiz-name", "app_rw");
+    check(await visible("#wiz-message"), true);
+    check(
+      (await text("#wiz-message")).includes(
+        '"app_rw" is a NOLOGIN group in step 1 and a LOGIN role in step 2. A role cannot be both.',
+      ),
+      true,
+    );
+    await page.screenshot({
+      path: path.join(artifacts, "wizard-clash.png"),
+      fullPage: true,
+    });
+    await next();
+    await next();
+    await next();
+    check(await page.$("#wiz-sql"), null);
+    check((await text("#wiz-error")).includes("A role cannot be both"), true);
+    // Fix it: remove the clashing role; the SQL comes back.
+    await page.click("[data-remove-role='1']");
+    check(await page.$("#wiz-sql").then(Boolean), true);
+
+    // Existing role + Execute, via Start over.
+    await page.click("#wiz-restart");
+    await page.click("[data-who=existing]");
+    check(await page.$("#wiz-password"), null);
+    await type("#wiz-name", "report_user");
+    await next();
+    await page.click("[data-level=execute]");
+    check(await page.$eval("#wiz-defaults", (e) => e.checked), true);
+    await type("#wiz-database", "appdb");
+    await page.click("[data-sug=schemas][data-v=sales]");
+    await next();
+    await next();
+    out = await sql();
+    check(out.includes("Required role does not exist"), true);
+    check(out.includes("CREATE ROLE"), false);
+    check(
+      out.includes(
+        'GRANT EXECUTE ON ALL ROUTINES IN SCHEMA "sales" TO "report_user";',
+      ),
+      true,
+    );
+
+    // Theme: switch persists in the shared mg-theme key and survives reload.
+    check(await page.$eval("html", (e) => e.dataset.themePref), "auto");
+    await page.click("[data-theme-choice=dark]");
+    check(await page.$eval("html", (e) => e.dataset.theme), "dark");
+    check(await page.evaluate(() => localStorage.getItem("mg-theme")), "dark");
+    const darkBg = await page.$eval(
+      "html",
+      (e) => getComputedStyle(e).backgroundColor,
+    );
+    check(darkBg, "rgb(15, 20, 27)");
+    await page.reload({ waitUntil: "networkidle0" });
+    check(await page.$eval("html", (e) => e.dataset.theme), "dark");
+    check(
+      await page.$eval("[data-theme-choice=dark]", (e) =>
+        e.getAttribute("aria-pressed"),
+      ),
+      "true",
+    );
+    await page.click("[data-theme-choice=light]");
+    check(await page.evaluate(() => localStorage.getItem("mg-theme")), "light");
+    await page.emulateMediaFeatures([
+      { name: "prefers-color-scheme", value: "dark" },
+    ]);
+    await page.click("[data-theme-choice=auto]");
+    check(await page.$eval("html", (e) => e.dataset.theme), "dark");
+    await page.emulateMediaFeatures([
+      { name: "prefers-color-scheme", value: "light" },
+    ]);
+    // Auto follows a system change without a reload.
+    await page.waitForFunction(
+      () => document.documentElement.dataset.theme === "light",
+      { timeout: 3000 },
+    );
+    checks++;
+
+    // More opens the untouched full builder; #more deep link opens it too.
+    await page.click("#more > summary");
+    check(await visible("#operation"), true);
+    await page.goto(url + "#more", { waitUntil: "networkidle0" });
+    check(await page.$eval("#more", (e) => e.open), true);
+
+    // Mobile: no sideways scroll, all inputs labelled.
+    await page.goto(url, { waitUntil: "networkidle0" });
+    await page.setViewport({ width: 390, height: 844, deviceScaleFactor: 1 });
+    check(
+      await page.evaluate(
+        () => document.documentElement.scrollWidth <= innerWidth,
+      ),
+      true,
+    );
+    check(
+      await page.evaluate(() =>
+        [...document.querySelectorAll("#wizard input,#wizard select")]
+          .filter((el) => !el.labels?.length && !el.getAttribute("aria-label"))
+          .map((el) => el.id),
+      ),
+      [],
+    );
+    check(external, []);
+    check(errors, []);
+    console.log(
+      `PASS: ${checks} wizard browser checks on ${await browser.version()}. Steps and validation, login + Developer SQL in one run, groups and PG14/17 membership, clash message and recovery, existing role + Execute, copy, theme switch with the shared mg-theme key, More with the full builder, mobile layout, no external requests.`,
+    );
+  } finally {
+    await browser.close();
+  }
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
