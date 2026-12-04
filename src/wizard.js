@@ -1,0 +1,423 @@
+// Four-step role wizard: Who, What access, Add to groups, Review.
+// It builds `role` operations and hands them to the same generator, review
+// and verification code the full builder uses.
+import { esc } from "./form-fields.js";
+import { generate, checkClashes } from "./generator.js";
+import { generateVerification } from "./verification.js";
+import { names } from "./sql-input.js";
+import { generatePassword } from "./password.js";
+import { highlight } from "./highlight.js";
+import {
+  WHO,
+  LEVELS,
+  CUSTOM_TYPES,
+  DEFAULT_TYPES,
+  DEFAULTS_ON,
+  roleTitle,
+} from "./wizard-plan.js";
+const $ = (id) => document.getElementById(id);
+const STEPS = ["Who", "What access", "Add to groups", "Review"];
+const WHO_HELP = {
+  login: "A person or app that signs in. Gets a password.",
+  group: "A reusable set of permissions. Cannot sign in.",
+  existing: "Grant to a role that is already in the cluster.",
+};
+const TYPE_LABEL = {
+  database: "Database",
+  schema: "Schema",
+  table: "Tables",
+  sequence: "Sequences",
+  routine: "Functions and procedures",
+  type: "Types",
+};
+const blank = (keep = {}) => ({
+  who: "login",
+  name: "",
+  password: generatePassword(),
+  level: "read",
+  database: keep.database ?? "",
+  schemas: [...(keep.schemas ?? [])],
+  defaults: true,
+  creators: "",
+  defaultTypes: [...DEFAULT_TYPES],
+  custom: {
+    database: ["CONNECT"],
+    schema: ["USAGE"],
+    table: ["SELECT"],
+    sequence: [],
+    routine: [],
+  },
+  ownSchema: false,
+  groups: [],
+  createGroups: true,
+});
+const S = { step: 1, reached: 1, cur: blank(), roles: [], show: false };
+let latest = "",
+  verification = "";
+const context = () => ({
+  platform: $("platform").value,
+  version: Number($("version").value),
+});
+// The wizard state as a generator operation.
+export function toOperation(c) {
+  return {
+    kind: "role",
+    who: c.who,
+    name: c.name,
+    ...(c.who === "login" ? { password: c.password } : {}),
+    level: c.level,
+    database: c.database,
+    schemas: c.schemas,
+    defaults: c.defaults,
+    creators: names(c.creators, true),
+    defaultTypes: c.defaultTypes,
+    custom: c.custom,
+    ownSchema: c.ownSchema,
+    groups: c.groups,
+    createGroups: c.createGroups,
+  };
+}
+const nameProblem = (value, what) => {
+  try {
+    names([value]);
+    return "";
+  } catch {
+    return `Enter ${what} (1–63 bytes, no control characters).`;
+  }
+};
+function problems(c, step) {
+  const out = [];
+  if (step === 1) {
+    const p = nameProblem(c.name, "a role name");
+    if (p) out.push(p);
+    else if (c.who !== "existing" && /^(pg_|rds|aurora)/i.test(c.name.trim()))
+      out.push("Choose a name that does not start with pg_, rds or aurora.");
+    else if (c.name.trim() === "PUBLIC")
+      out.push("PUBLIC cannot be used here.");
+    if (c.who === "login" && !c.password.trim())
+      out.push("A login needs a password.");
+    if (c.who === "login" && /[\x00-\x1f\x7f]/.test(c.password))
+      out.push("Passwords cannot contain control characters.");
+  }
+  if (step === 2) {
+    const p = nameProblem(c.database, "a database name");
+    if (p) out.push(p);
+    if (!c.schemas.length) out.push("Add at least one schema.");
+    if (
+      c.level === "custom" &&
+      !Object.values(c.custom).some((list) => list.length)
+    )
+      out.push("Tick at least one privilege.");
+  }
+  if (step === 3)
+    for (const g of c.groups)
+      if (g === c.name.trim()) out.push(`${g} cannot join itself.`);
+  return out;
+}
+// Plan-level clash: one name used as a LOGIN role and as a NOLOGIN group.
+function clash() {
+  const ops = [...S.roles, S.cur]
+    .filter((c) => c.name.trim() && !nameProblem(c.name, "x"))
+    .map(toOperation);
+  try {
+    checkClashes(ops);
+    return "";
+  } catch (e) {
+    return e.message;
+  }
+}
+const chips = (key, items) =>
+  items
+    .map(
+      (v, i) =>
+        `<span class="chip">${esc(v)}<button type="button" data-rm="${key}" data-i="${i}" aria-label="Remove ${esc(v)}">×</button></span>`,
+    )
+    .join("");
+function tagField(key, label, items, suggestions, hint, placeholder) {
+  const sug = suggestions
+    .filter((v) => !items.includes(v))
+    .map(
+      (v) =>
+        `<button type="button" class="chip suggestion" data-sug="${key}" data-v="${esc(v)}">+ ${esc(v)}</button>`,
+    )
+    .join("");
+  return `<div class="field"><label for="wiz-${key}-in">${label}</label><div class="add-row"><input id="wiz-${key}-in" autocomplete="off" spellcheck="false" placeholder="${esc(placeholder)}" aria-describedby="wiz-${key}-hint"><button type="button" class="button" data-add="${key}">Add</button></div><div class="chips" id="wiz-${key}-chips">${chips(key, items)}${sug}</div><p class="hint" id="wiz-${key}-hint">${hint}</p></div>`;
+}
+function cards(kind, entries, active) {
+  return entries
+    .map(
+      ([key, title, help, tag]) =>
+        `<button type="button" class="pick${key === active ? " active" : ""}" data-${kind}="${key}" aria-pressed="${key === active}"><strong>${esc(title)}${tag ? ` <span class="tag">${tag}</span>` : ""}</strong><span>${esc(help)}</span></button>`,
+    )
+    .join("");
+}
+function stepWho(c) {
+  return `<h2>Who gets the access?</h2><p class="description">The role you pick here receives the grants in step 2 directly, so you can create a login and give it access in one run.</p>
+<div class="pick-cards" role="group" aria-label="Role type">${cards(
+    "who",
+    Object.entries(WHO).map(([k, t]) => [k, t, WHO_HELP[k]]),
+    c.who,
+  )}</div>
+<div class="field"><label for="wiz-name">${c.who === "existing" ? "Existing role name" : "Role name"}</label><input id="wiz-name" value="${esc(c.name)}" autocomplete="off" spellcheck="false" placeholder="${c.who === "group" ? "app_rw" : "app_user"}" aria-describedby="wiz-name-hint"><p class="hint" id="wiz-name-hint">${
+    c.who === "existing"
+      ? "The script stops with a clear error if this role does not exist."
+      : "Cluster-wide. If the role already exists with other attributes (SUPERUSER, CREATEDB, the other LOGIN setting), the script stops instead of changing it."
+  }</p></div>
+${
+  c.who === "login"
+    ? `<div class="field"><label for="wiz-password">Password</label><div class="password-row"><input id="wiz-password" value="${esc(c.password)}" autocomplete="off" spellcheck="false" aria-describedby="wiz-password-hint"><button type="button" class="button small" id="wiz-regenerate">Regenerate</button></div><p class="hint" id="wiz-password-hint">16 random characters from this browser. Editable. Not saved; it appears only in the setup SQL. An existing compatible login keeps its current password.</p></div>`
+    : ""
+}`;
+}
+function stepAccess(c) {
+  let extra = "";
+  if (c.level === "custom")
+    extra = Object.entries(CUSTOM_TYPES)
+      .map(
+        ([key, privileges]) =>
+          `<fieldset class="field custom-group"><legend>${TYPE_LABEL[key]}</legend><div class="checks">${privileges
+            .map(
+              (p) =>
+                `<label class="check"><input type="checkbox" data-custom="${key}" value="${p}"${c.custom[key].includes(p) ? " checked" : ""}><span>${p}</span></label>`,
+            )
+            .join("")}</div></fieldset>`,
+      )
+      .join("");
+  if (c.level === "owner")
+    extra = `<div class="field"><label class="check"><input type="checkbox" id="wiz-own-schema"${c.ownSchema ? " checked" : ""}><span>Also make this role the owner of the schemas (ALTER SCHEMA … OWNER TO). Objects inside keep their current owners.</span></label></div>`;
+  const defaultsLabel =
+    c.level === "developer"
+      ? "Also give this role access to tables, sequences and functions that others create later (default privileges)"
+      : "Default privileges: give the same access on objects created later";
+  return `<h2>What access?</h2><p class="description">Pick a preset. It applies to one database and the schemas you list.</p>
+<div class="pick-cards" role="group" aria-label="Access level">${cards(
+    "level",
+    Object.entries(LEVELS).map(([k, v]) => [k, v.title, v.help, v.tag]),
+    c.level,
+  )}</div>
+<div class="field-grid"><div class="field"><label for="wiz-database">Database</label><input id="wiz-database" value="${esc(c.database)}" autocomplete="off" spellcheck="false" placeholder="appdb" aria-describedby="wiz-database-hint"><p class="hint" id="wiz-database-hint">${c.level === "developer" ? "Gets CONNECT and TEMPORARY." : c.level === "owner" ? "Gets ALL PRIVILEGES (CONNECT, CREATE, TEMPORARY)." : "Gets CONNECT."} Run the script while connected to this database.</p></div><div></div></div>
+${tagField("schemas", "Schemas", c.schemas, ["sales", "public"], "Press Enter or Add. Comma-separated names work too.", "sales")}
+${extra}
+<div class="field"><label class="check"><input type="checkbox" id="wiz-defaults"${c.defaults ? " checked" : ""}><span>${defaultsLabel}</span></label></div>
+<details class="field advanced" id="wiz-default-options"${c.creators.trim() || c.defaultTypes.length !== DEFAULT_TYPES.length ? " open" : ""}><summary>Default privileges options</summary>
+<div class="field"><label for="wiz-creators">Future object creators (optional)</label><input id="wiz-creators" value="${esc(c.creators)}" autocomplete="off" spellcheck="false" placeholder="app_owner" aria-describedby="wiz-creators-hint"><p class="hint" id="wiz-creators-hint">Blank = only objects created by the role that runs the script. Comma-separated.</p></div>
+<fieldset class="field custom-group"><legend>Object types that get defaults</legend><div class="checks">${DEFAULT_TYPES.map(
+    (t) =>
+      `<label class="check"><input type="checkbox" data-deftype="${t}"${c.defaultTypes.includes(t) ? " checked" : ""}><span>${TYPE_LABEL[t]}</span></label>`,
+  ).join("")}</div></fieldset></details>`;
+}
+function stepGroups(c) {
+  const known = [...S.roles, S.cur]
+    .filter((r) => r.who === "group" && r !== c)
+    .map((r) => r.name.trim())
+    .filter(Boolean);
+  return `<h2>Add to groups <span class="hint">(optional)</span></h2><p class="description">Make <strong>${esc(c.name.trim() || "the role")}</strong> a member of one or more of your NOLOGIN groups, for example an existing read-write group. Skip this step if step 2 is enough. Predefined pg_* roles and revokes are under More → Membership.</p>
+${tagField(
+  "groups",
+  "Groups to join",
+  c.groups,
+  [...new Set([...known, "app_readers"])].filter((g) => g !== c.name.trim()),
+  "Press Enter or Add. Each group must be a NOLOGIN group without elevated attributes.",
+  "app_rw",
+)}
+<div class="field"><label class="check"><input type="checkbox" id="wiz-create-groups"${c.createGroups ? " checked" : ""}><span>Create a listed group if it does not exist yet (NOLOGIN, no elevated attributes). Untick to stop with an error instead.</span></label></div>`;
+}
+function stepReview() {
+  const all = [...S.roles, S.cur];
+  let result,
+    error = "";
+  try {
+    const ops = all.map(toOperation);
+    result = generate(context(), ops);
+    verification = generateVerification(context(), ops).sql;
+    latest = result.sql;
+  } catch (e) {
+    error = e.message;
+    latest = verification = "";
+  }
+  const list = all
+    .map(
+      (c, i) =>
+        `<li><span>${esc(roleTitle(toOperation(c)))}</span>${all.length > 1 ? `<button type="button" class="text-button" data-remove-role="${i}">Remove</button>` : ""}</li>`,
+    )
+    .join("");
+  return `<h2>Review and run</h2><p class="description">The SQL runs top to bottom in one transaction: roles first, then access, then group membership. It is safe to run again: roles are created only if missing and grants repeat harmlessly.</p>
+<div class="wiz-summary"><strong>This script will set up:</strong><ol id="wiz-roles">${list}</ol><button type="button" class="button small" id="wiz-add-role">Add another role to this script</button></div>
+${
+  error
+    ? `<p class="form-error" id="wiz-error" role="alert">${esc(error)}</p>`
+    : `<div class="preview-toolbar"><span class="file-label">permission-plan.sql</span><div><button class="button small" id="wiz-copy" type="button">Copy SQL</button><button class="button small" id="wiz-download" type="button">Download .sql</button></div></div>
+<pre id="wiz-sql" tabindex="0" aria-label="Setup SQL script"><code id="wiz-sql-code">${highlight(latest)}</code></pre>
+<details class="verification" id="wiz-verification"><summary>Verification SQL <span class="hint">read-only, run after setup</span></summary><div class="preview-toolbar"><span class="file-label">permission-verification.sql</span><div><button class="button small" id="wiz-verify-copy" type="button">Copy verification SQL</button><button class="button small" id="wiz-verify-download" type="button">Download .sql</button></div></div><pre tabindex="0" aria-label="Read-only verification SQL script"><code id="wiz-verify-code">${highlight(verification)}</code></pre></details>
+<details class="field advanced" id="wiz-notes"><summary>Before you run this <span class="adv-count">(${result.warnings.length} notes)</span></summary><ul class="wiz-warnings">${result.warnings.map((w) => `<li>${esc(w)}</li>`).join("")}</ul></details>`
+}<p id="wiz-status" class="hint" role="status" aria-live="polite"></p>`;
+}
+function renderSteps() {
+  $("wiz-steps").innerHTML = STEPS.map((title, i) => {
+    const n = i + 1;
+    const state = n === S.step ? "active" : n < S.step ? "done" : "";
+    return `<li class="${state}"><button type="button" data-go="${n}"${n > S.reached ? " disabled" : ""}${n === S.step ? ' aria-current="step"' : ""}><span class="num" aria-hidden="true">${n < S.step ? "✓" : n}</span>${title}</button></li>`;
+  }).join("");
+}
+function showMessage() {
+  const errors = S.show && S.step < 4 ? problems(S.cur, S.step) : [];
+  const conflict = S.step < 4 ? clash() : "";
+  const box = $("wiz-message");
+  box.hidden = !errors.length && !conflict;
+  box.innerHTML = [
+    errors.length
+      ? `<strong>Check this step</strong>${errors.map((e) => `<span>${esc(e)}</span>`).join("")}`
+      : "",
+    conflict ? `<strong>Name clash</strong><span>${esc(conflict)}</span>` : "",
+  ].join("");
+}
+export function render() {
+  renderSteps();
+  const c = S.cur;
+  $("wiz-panel").innerHTML = [stepWho, stepAccess, stepGroups, stepReview][
+    S.step - 1
+  ](c);
+  $("wiz-back").hidden = S.step === 1;
+  $("wiz-next").hidden = S.step === 4;
+  $("wiz-next").textContent = S.step === 3 ? "Review SQL →" : "Next →";
+  $("wiz-restart").hidden = S.step !== 4;
+  showMessage();
+}
+function go(step) {
+  S.step = step;
+  S.reached = Math.max(S.reached, step);
+  S.show = false;
+  render();
+  $("wiz-panel").querySelector("h2")?.focus?.();
+}
+function tryAdvance(target) {
+  for (let s = S.step; s < target; s++)
+    if (problems(S.cur, s).length) {
+      if (s !== S.step) go(s);
+      S.show = true;
+      showMessage();
+      return;
+    }
+  go(target);
+}
+function addTag(key, raw) {
+  for (const v of String(raw)
+    .split(/[,\n]/)
+    .map((x) => x.trim())
+    .filter(Boolean))
+    if (!S.cur[key].includes(v)) S.cur[key].push(v);
+  render();
+  $(`wiz-${key}-in`)?.focus();
+}
+async function copy(text, what) {
+  try {
+    await navigator.clipboard.writeText(text);
+    $("wiz-status").textContent = `${what} copied to clipboard.`;
+  } catch {
+    $("wiz-status").textContent =
+      "Clipboard unavailable. Select the SQL or download the file.";
+  }
+}
+function download(text, file) {
+  const url = URL.createObjectURL(
+      new Blob([text], { type: "application/sql;charset=utf-8" }),
+    ),
+    a = document.createElement("a");
+  a.href = url;
+  a.download = file;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  $("wiz-status").textContent = `${file} downloaded.`;
+}
+export function initWizard() {
+  const root = $("wizard");
+  root.addEventListener("click", (e) => {
+    const t = e.target.closest("button");
+    if (!t) return;
+    const c = S.cur;
+    if (t.dataset.go) {
+      const n = Number(t.dataset.go);
+      n > S.step ? tryAdvance(n) : go(n);
+    } else if (t.dataset.who) {
+      c.who = t.dataset.who;
+      render();
+    } else if (t.dataset.level) {
+      c.level = t.dataset.level;
+      c.defaults = DEFAULTS_ON.includes(c.level);
+      render();
+    } else if (t.id === "wiz-regenerate") {
+      c.password = generatePassword();
+      $("wiz-password").value = c.password;
+    } else if (t.dataset.add)
+      addTag(t.dataset.add, $(`wiz-${t.dataset.add}-in`).value);
+    else if (t.dataset.sug) addTag(t.dataset.sug, t.dataset.v);
+    else if (t.dataset.rm) {
+      c[t.dataset.rm].splice(Number(t.dataset.i), 1);
+      render();
+    } else if (t.dataset.removeRole !== undefined) {
+      const i = Number(t.dataset.removeRole);
+      if (i < S.roles.length) S.roles.splice(i, 1);
+      else S.cur = S.roles.pop();
+      render();
+    } else if (t.id === "wiz-next") tryAdvance(S.step + 1);
+    else if (t.id === "wiz-back") go(S.step - 1);
+    else if (t.id === "wiz-add-role") {
+      S.roles.push(S.cur);
+      S.cur = blank({ database: S.cur.database, schemas: S.cur.schemas });
+      S.reached = 1;
+      go(1);
+    } else if (t.id === "wiz-restart") {
+      S.roles = [];
+      S.cur = blank();
+      S.reached = 1;
+      go(1);
+    } else if (t.id === "wiz-copy") copy(latest, "Setup SQL");
+    else if (t.id === "wiz-download") download(latest, "permission-plan.sql");
+    else if (t.id === "wiz-verify-copy") copy(verification, "Verification SQL");
+    else if (t.id === "wiz-verify-download")
+      download(verification, "permission-verification.sql");
+  });
+  root.addEventListener("keydown", (e) => {
+    const id = e.target.id || "";
+    if (
+      e.key !== "Enter" ||
+      e.target.tagName !== "INPUT" ||
+      e.target.type === "checkbox"
+    )
+      return;
+    e.preventDefault();
+    if (/^wiz-(schemas|groups)-in$/.test(id))
+      addTag(id.slice(4, -3), e.target.value);
+    else tryAdvance(S.step + 1);
+  });
+  root.addEventListener("input", (e) => {
+    const t = e.target,
+      c = S.cur;
+    if (t.id === "wiz-name") c.name = t.value;
+    else if (t.id === "wiz-password") c.password = t.value;
+    else if (t.id === "wiz-database") c.database = t.value;
+    else if (t.id === "wiz-creators") c.creators = t.value;
+    else return;
+    showMessage();
+  });
+  root.addEventListener("change", (e) => {
+    const t = e.target,
+      c = S.cur;
+    const toggle = (list, v, on) => {
+      const i = list.indexOf(v);
+      if (on && i < 0) list.push(v);
+      if (!on && i >= 0) list.splice(i, 1);
+    };
+    if (t.id === "wiz-defaults") c.defaults = t.checked;
+    else if (t.id === "wiz-own-schema") c.ownSchema = t.checked;
+    else if (t.id === "wiz-create-groups") c.createGroups = t.checked;
+    else if (t.dataset.custom)
+      toggle(c.custom[t.dataset.custom], t.value, t.checked);
+    else if (t.dataset.deftype)
+      toggle(c.defaultTypes, t.dataset.deftype, t.checked);
+    else if (t.id === "platform" || t.id === "version") {
+      if (S.step === 4) render();
+    }
+  });
+  render();
+}

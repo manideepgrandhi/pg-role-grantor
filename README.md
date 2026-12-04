@@ -18,13 +18,29 @@ Open `http://127.0.0.1:8080`. ES modules need HTTP, so opening `index.html` dire
 
 ## Build a script
 
+The page opens on a four-step wizard. Each role gets its grants directly, so you can create a login and give it access in one run.
+
+1. **Who.** Pick **New login user**, **New group (NOLOGIN)** or **Existing role**, and enter the name. A login gets a 16-character random password that you can edit or regenerate. For an existing role, the script stops with "Required role does not exist" if it is missing.
+2. **What access.** Pick a level, the database and one or more schemas (Enter or **Add**; `sales` and `public` are one-click suggestions). The levels are **Read-only**, **Read-write**, **Execute (functions)**, **Developer / create objects**, **Owner** and **Custom** (see [Wizard access levels](#wizard-access-levels)). The default-privileges box covers objects created later. **Default privileges options** holds the future-object creators and the object types.
+3. **Add to groups (optional).** List NOLOGIN groups to join. A missing group is created first, unless you untick that box to require it instead.
+4. **Review.** Read the summary, then use **Copy SQL** or **Download .sql**. **Verification SQL** (read-only) and **Before you run this** notes are under the SQL. **Add another role to this script** starts the wizard again for a second role in the same script. **Start over** clears the wizard.
+
+Engine (PostgreSQL or Aurora PostgreSQL) and major version (14–17, default 17) sit at the top right and apply to the wizard and the full builder.
+
+**Run order and clashes.** Every script runs in a fixed order: create or check roles, then grant access, then grant group memberships, whatever order the steps were added in. If one name is a LOGIN role in one step and a NOLOGIN group in another, the wizard and the full builder both stop with a clear message such as `"app_rw" is a LOGIN role in step 1 and a NOLOGIN group in step 2. A role cannot be both.` The DO-block check in the script still refuses an existing role with the wrong LOGIN setting or elevated attributes.
+
+**Theme.** **Auto / Light / Dark** in the header. The choice is stored under the shared `mg-theme` key, so it carries across the other sites on `manideepgrandhi.github.io`.
+
+### Full builder (under More)
+
+Everything that was on the page before is unchanged under the collapsed **More** section. Open it with a click or the `#more` link. It holds the **Operation** dropdown (Access setup, Grants, Membership, Create role, FDW setup), the script plan, **Generated SQL**, **Verification SQL**, **Before you run this**, and **Permission coverage & boundaries**. Use it for grants on any object type, PUBLIC, WITH GRANT OPTION, REVOKE, column grants, membership REVOKE and ADMIN / INHERIT / SET options, predefined `pg_*` roles, and FDW setup.
+
 1. In **Operation**, keep **Access setup** for a reader, read-write, or routine-executor group. Replace every `example_` value with your own name.
-2. Check the target next to it: the engine (PostgreSQL or Aurora PostgreSQL) and a supported major version. PostgreSQL 17 is the default.
-3. Enter the database and schemas. **Assign to users / roles** is optional and starts blank. **Future object creators** is under the collapsed **Advanced options**.
-4. Select **Add to script**.
-5. Pick another operation (**Grants**, **Membership**, **Create role**, or **FDW setup**) to add more. Remove an operation to replace it.
-6. Expand items in **Script plan** and read **Before you run this**.
-7. Select **Copy SQL** or **Download .sql**. Run the script yourself in the intended database using an account with the required authority.
+2. Enter the database and schemas. **Assign to users / roles** is optional and starts blank. **Future object creators** is under the collapsed **Advanced options**.
+3. Select **Add to script**.
+4. Pick another operation (**Grants**, **Membership**, **Create role**, or **FDW setup**) to add more. Remove an operation to replace it.
+5. Expand items in **Script plan** and read **Before you run this**.
+6. Select **Copy SQL** or **Download .sql**. Run the script yourself in the intended database using an account with the required authority.
 
 Optional fields show a grey placeholder instead of an example value. Required fields keep `example_` values to replace.
 
@@ -129,7 +145,20 @@ Each object category supports GRANT, REVOKE, ALL PRIVILEGES, grant options, gran
 
 PostgreSQL predefined roles appear separately in **Membership**. The list follows the selected major. `pg_database_owner` is disabled because membership is implicit. Server-file and server-program roles are disabled for Aurora. Other Aurora built-in assignments require release-specific availability and grant authority. AWS-managed `rds*` and `aurora*` roles are not generated.
 
-## Access profiles
+## Wizard access levels
+
+| Level | Database | Schemas | Existing objects (`ALL ... IN SCHEMA`) | Default privileges (optional) |
+| ----- | -------- | ------- | -------------------------------------- | ----------------------------- |
+| Read-only | CONNECT | USAGE | SELECT on tables; SELECT, USAGE on sequences; EXECUTE on functions | same, plus USAGE on types (on by default) |
+| Read-write | CONNECT | USAGE | Read-only plus INSERT, UPDATE, DELETE, TRUNCATE on tables | same (on by default) |
+| Execute (functions) | CONNECT | USAGE | EXECUTE on routines | EXECUTE on functions (on by default) |
+| **Developer / create objects** (new) | CONNECT, TEMPORARY | USAGE, CREATE | none | read-write on tables, SELECT + USAGE on sequences, EXECUTE, type USAGE (off by default) |
+| Owner | ALL PRIVILEGES | ALL PRIVILEGES | ALL PRIVILEGES on tables, sequences, routines | ALL PRIVILEGES (off by default); optional `ALTER SCHEMA ... OWNER TO` |
+| Custom | ticked | ticked | ticked table / sequence / routine privileges | the same object privileges |
+
+Developer lets the role create tables, views and functions in the schemas, which it then owns, and create temporary tables. It does not read tables other roles created. Tick default privileges, or add the role to a read-write group in step 3, for that. Owner's schema takeover needs the role running the script to be a member of the new owner; on RDS and Aurora, GRANT the role to your admin user first. Objects inside the schema keep their owners.
+
+## Access profiles (full builder)
 
 - **Reader** grants database CONNECT and schema USAGE, plus, on existing objects and as future defaults in the selected schemas:
   - SELECT on tables, views, and foreign tables
@@ -159,7 +188,7 @@ Aurora `rds_superuser` is not a PostgreSQL superuser. Managed host operations, t
 
 Names are entered without SQL quoting and quoted by the generator. Lists use commas or newlines. Qualified objects use `schema.name`. Names containing literal dots or list delimiters cannot be represented by these controls. Internal double quotes are escaped, control characters and names longer than 63 UTF-8 bytes are rejected, and SQL-like name text remains a quoted identifier. Routine argument types use a restricted grammar rather than raw SQL. No free-form SQL editor is exposed.
 
-Generated scripts use a transaction, with no automatic execution. Transactions do not convert PostgreSQL's partial-grant warnings into errors. Scripts are additive except where the user explicitly selects REVOKE. CASCADE can affect other users' dependent grants. No DROP ROLE, DROP OWNED, or ownership transfer operations are generated.
+Generated scripts use a transaction, with no automatic execution. Transactions do not convert PostgreSQL's partial-grant warnings into errors. Scripts are additive except where the user explicitly selects REVOKE. CASCADE can affect other users' dependent grants. No DROP ROLE or DROP OWNED operations are generated. The only ownership change is the optional `ALTER SCHEMA ... OWNER TO` of the wizard's Owner level, which you tick yourself.
 
 ## Test
 
@@ -186,7 +215,18 @@ SITE_URL=http://127.0.0.1:8086/ CHROME_BIN=/usr/bin/google-chrome npm run test:u
 
 Set `ARTIFACTS` to change the screenshot and download output directory. The default is `/workspace/pg-role-grantor-artifacts`. The browser suite verifies the actual clipboard, downloaded bytes, offline reload, the operation dropdown, the Grants toggle, placeholders, keyboard controls, validation, and both responsive layouts. It also rejects unexpected external HTTP requests and browser errors.
 
-Verified in this build (2026-11-11): 89 generator, password, and review tests, and 79 general browser checks, 27 FDW browser checks, 149 reset browser checks, 201 checkbox browser checks, and 87 summary and verification browser checks on Chrome **156.0.8078.47**. The generated LOGIN SQL was syntax-checked with the PostgreSQL 17 parser (libpg-query) using fixed fixture passwords. The PostgreSQL integration suites do not yet cover WITH LOGIN and were not rerun in this build, because no local PostgreSQL server was available. They last passed on PostgreSQL **17.5** before the v7 change. Majors 14–16 have catalog and generator tests, not live-engine tests. No Aurora cluster was used.
+**Role wizard tests (v11).** `npm test` also runs `tests/wizard.test.js`: the investigation cases (Create role WITH LOGIN plus Access setup with the same name, the reverse order, NOLOGIN plus LOGIN with the same name, and a member created later in the plan), every wizard level, run order, clashes and input checks. The live suite runs every main wizard path on a fresh database and again as a rerun, checks the real privileges, runs the read-only verification SQL, and confirms the clash cases never reach the server. It works on PostgreSQL 14–17:
+
+```sh
+PGHOST=/tmp PGPORT=5544 PGUSER=postgres npm run test:wizard-postgres
+SITE_URL=http://127.0.0.1:8086/ CHROME_BIN=/usr/bin/google-chrome npm run test:wizard-ui
+```
+
+The older browser suites open the full builder through `#more`. GitHub Actions (`.github/workflows/ci.yml`) runs `npm test`, the live wizard suite on PostgreSQL 14, 16 and 17 (plus `tests/postgres.js` on 17), and all seven browser suites on every pull request and push to `main`.
+
+Verified in the v11 build (2026-12-04): 103 generator, password, review and wizard tests; 60 live wizard checks on each of PostgreSQL 14.25, 16.16 and 17.12 (embedded-postgres); 106 + 151 PostgreSQL 17 integration checks and 52 + 41 FDW checks; and 61 wizard, 79 general, 38 layout, 87 review, 149 reset, 201 checkbox and 27 FDW browser checks on Chrome 156.0.8078.47. No Aurora cluster was used.
+
+Earlier, verified in v8 (2026-11-11): 89 generator, password, and review tests, and 79 general browser checks, 27 FDW browser checks, 149 reset browser checks, 201 checkbox browser checks, and 87 summary and verification browser checks on Chrome **156.0.8078.47**. The generated LOGIN SQL was syntax-checked with the PostgreSQL 17 parser (libpg-query) using fixed fixture passwords. The PostgreSQL integration suites do not yet cover WITH LOGIN and were not rerun in this build, because no local PostgreSQL server was available. They last passed on PostgreSQL **17.5** before the v7 change. Majors 14–16 have catalog and generator tests, not live-engine tests. No Aurora cluster was used.
 
 Run the reset browser suite against the same local server:
 
@@ -245,6 +285,10 @@ Publish these static files to any HTTPS static host. GitHub Pages can serve the 
 Publishing is a separate action from generating SQL. A local build does not prove a public site is deployed. Verify the live URL and browser behavior after deployment. When releasing changed application files, bump the service-worker cache version in `sw.js`.
 
 ## Changelog
+
+See also the [What's new page](https://manideepgrandhi.github.io/pg-role-grantor/whats-new.html).
+
+- **Unreleased (v11)** Four-step role wizard (Who, What access, Add to groups, Review) replaces Create role, Access setup and Membership as the main flow. Grants go straight to the role from step 1, so creating a login and giving it access in one run no longer fails with "Existing group role has incompatible attributes". A plan-level clash check stops one name being both a LOGIN role and a NOLOGIN group, in the wizard and the full builder. Every script now runs roles first, then access, then memberships, which also fixes an access setup whose member was created later in the plan. New **Developer / create objects** level: CONNECT and TEMPORARY on the database, USAGE and CREATE on the schemas, optional default privileges. Owner level with optional schema takeover, and Custom level. Light / dark / auto theme on the shared `mg-theme` key. The previous builder is unchanged under **More**. GitHub Actions CI. Service-worker cache `pg-role-grantor-v11`.
 
 - **v10** (2026-11-19) Simpler UI, nothing removed: **Operation** comes first, then the engine and version. Rarely used settings moved into collapsed **Advanced options** with an "(N set)" count (future-object creators, grant and revoke options, membership options, FDW TLS). Field hints sit behind a **?** button. FDW setup is split into three numbered steps. The generated SQL is unchanged. Service-worker cache `pg-role-grantor-v10`.
 - **v9** (2026-11-12) Footer adds a **More tools** list of the other live sites (home, DB Cheat Sheet, pg-commands, Paisa Diary, Office Days, and the three RDS compliance What's new pages). Generator behaviour is unchanged. Service-worker cache `pg-role-grantor-v9`.

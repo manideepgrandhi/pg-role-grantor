@@ -1,9 +1,12 @@
 import { generate, splitObjects, profileGrants } from "./generator.js";
 import { names, identifier, argumentType } from "./sql-input.js";
 import { catalog } from "./catalog.js";
+import { expandRole, roleTitle } from "./wizard-plan.js";
 
 // Shared expansion for review text and catalog inspection. Setup generation remains authoritative.
 export function expandOperation(ctx, op) {
+  if (op.kind === "role")
+    return expandRole(ctx, op).map(({ phase, ...part }) => part);
   if (op.kind === "profile") {
     const base = { action: "grant", grantees: [op.group] };
     const schemas = names(op.schemas),
@@ -135,6 +138,10 @@ export function expandOperation(ctx, op) {
 }
 export function describeOperation(ctx, op) {
   const list = (value) => names(value, true).join(", ");
+  if (op.kind === "require")
+    return `Check that role ${list(op.roles)} already exists; stop the script if it does not`;
+  if (op.kind === "schemaOwner")
+    return `ALTER SCHEMA ${names([op.schema])[0]} OWNER TO ${names([op.owner])[0]} (objects inside keep their owners)`;
   if (op.kind === "group")
     return op.login === true
       ? `CREATE or reuse compatible LOGIN role ${names([op.group])[0]} with a password set (an existing compatible role keeps its current password); LOGIN, NOSUPERUSER, NOCREATEDB, NOCREATEROLE, NOREPLICATION, NOBYPASSRLS, INHERIT`
@@ -194,11 +201,13 @@ export function summarize(ctx, operations) {
     return {
       number: index + 1,
       title:
-        op.kind === "profile"
-          ? `${op.profile === "writer" ? "Read + write" : op.profile === "reader" ? "Reader" : "Routine executor"} profile → ${op.group}; database ${op.database}; schemas ${names(op.schemas).join(", ")}${names(op.creators, true).length ? "" : "; future defaults only for objects the executing role creates"}`
-          : op.objects?.length > 1
-            ? groupTitle(ctx, op)
-            : details[0],
+        op.kind === "role"
+          ? roleTitle(op)
+          : op.kind === "profile"
+            ? `${op.profile === "writer" ? "Read + write" : op.profile === "reader" ? "Reader" : "Routine executor"} profile → ${op.group}; database ${op.database}; schemas ${names(op.schemas).join(", ")}${names(op.creators, true).length ? "" : "; future defaults only for objects the executing role creates"}`
+            : op.objects?.length > 1
+              ? groupTitle(ctx, op)
+              : details[0],
       details,
     };
   });

@@ -14,7 +14,9 @@
     "test:reset-ui": "node tests/reset-browser.cjs",
     "test:checkbox-ui": "node tests/checkbox-browser.cjs",
     "test:review-ui": "node tests/review-browser.cjs",
-    "test:simplify-ui": "node tests/simplify-browser.cjs"
+    "test:simplify-ui": "node tests/simplify-browser.cjs",
+    "test:wizard-postgres": "node tests/wizard-postgres.js",
+    "test:wizard-ui": "node tests/wizard-browser.cjs"
   },
   "description": "Offline PostgreSQL and Aurora PostgreSQL privilege script generator"
 }

@@ -21,7 +21,40 @@ const fdw = {
   importFilter: "limit",
   tables: "example_items",
 };
+const wizardRole = (extra) => ({
+  kind: "role",
+  who: "login",
+  name: "app_user",
+  password: "change_me_Example1",
+  level: "developer",
+  database: "appdb",
+  schemas: ["sales"],
+  defaults: false,
+  ...extra,
+});
 export const EXAMPLE_PLANS = {
+  "wizard-login-developer.sql": [wizardRole({})],
+  "wizard-group-read.sql": [
+    wizardRole({
+      who: "group",
+      name: "app_rw",
+      password: undefined,
+      level: "read",
+      defaults: true,
+    }),
+  ],
+  "wizard-existing-execute.sql": [
+    wizardRole({
+      who: "existing",
+      name: "report_user",
+      password: undefined,
+      level: "execute",
+      defaults: true,
+    }),
+  ],
+  "wizard-login-write-groups.sql": [
+    wizardRole({ level: "write", groups: ["app_readers"] }),
+  ],
   "writer.sql": [
     {
       kind: "profile",

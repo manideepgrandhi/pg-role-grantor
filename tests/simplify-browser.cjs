@@ -3,7 +3,8 @@ const assert = require("node:assert/strict");
 // Checks the simplified layout with real clicks and typing: common fields up
 // front, rarely used ones in collapsed Advanced options, hints behind "?".
 (async () => {
-  const url = process.env.SITE_URL || "http://127.0.0.1:8086/";
+  // The full builder lives under More; #more opens it on load.
+  const url = (process.env.SITE_URL || "http://127.0.0.1:8086/") + "#more";
   const browser = await puppeteer.launch({
     executablePath: process.env.CHROME_BIN || "/usr/bin/google-chrome",
     headless: true,
@@ -28,10 +29,17 @@ const assert = require("node:assert/strict");
       page.$eval(`#${id} > summary .adv-count`, (e) => e.textContent);
     const open = (id) => page.$eval(`#${id}`, (e) => e.open);
     const add = () => page.click("button[type=submit]");
-    // Operation comes first, then the target engine and version.
+    // The engine and version sit in the wizard header and serve both the
+    // wizard and the full builder; the builder line keeps only Operation.
     check(
-      await page.$$eval(".engine-line select", (els) => els.map((e) => e.id)),
-      ["operation", "platform", "version"],
+      await page.$$eval(".target-line select", (els) => els.map((e) => e.id)),
+      ["platform", "version"],
+    );
+    check(
+      await page.$$eval(".builder .engine-line select", (els) =>
+        els.map((e) => e.id),
+      ),
+      ["operation"],
     );
     // Access setup: creators is out of sight until Advanced is opened.
     check(await open("profile-advanced"), false);

@@ -271,6 +271,14 @@ function groupEvidence(op) {
  r.rolcanlogin,r.rolsuper,r.rolcreatedb,r.rolcreaterole,r.rolreplication,r.rolbypassrls,r.rolinherit
 FROM (VALUES (${l(names([op.group])[0])})) wanted(name) LEFT JOIN pg_catalog.pg_roles r ON r.rolname=wanted.name`;
 }
+function requireEvidence(op) {
+  return `SELECT wanted.name AS role_name, CASE WHEN r.oid IS NULL THEN 'MISSING_ROLE' ELSE 'ROLE_EXISTS' END AS status, r.rolcanlogin
+FROM (VALUES ${values(names(op.roles))}) wanted(name) LEFT JOIN pg_catalog.pg_roles r ON r.rolname=wanted.name`;
+}
+function ownerEvidence(op) {
+  return `SELECT wanted.name AS schema_name, n.oid IS NOT NULL AS schema_exists, owner.rolname AS current_owner, ${l(names([op.owner])[0])} AS requested_owner
+FROM (VALUES (${l(names([op.schema])[0])})) wanted(name) LEFT JOIN pg_catalog.pg_namespace n ON n.nspname=wanted.name LEFT JOIN pg_catalog.pg_roles owner ON owner.oid=n.nspowner`;
+}
 function fdwEvidence(op) {
   const tables =
     op.mode === "server"
@@ -287,15 +295,19 @@ export function generateVerification(ctx, operations) {
   operations.forEach((original, index) =>
     expandOperation(ctx, original).forEach((op) => {
       const query =
-        op.kind === "group"
-          ? groupEvidence(op)
-          : op.kind === "membership"
-            ? membershipEvidence(ctx, op)
-            : op.kind === "default"
-              ? defaultEvidence(ctx, op)
-              : op.kind === "fdw"
-                ? fdwEvidence(op)
-                : objectEvidence(ctx, op);
+        op.kind === "require"
+          ? requireEvidence(op)
+          : op.kind === "schemaOwner"
+            ? ownerEvidence(op)
+            : op.kind === "group"
+              ? groupEvidence(op)
+              : op.kind === "membership"
+                ? membershipEvidence(ctx, op)
+                : op.kind === "default"
+                  ? defaultEvidence(ctx, op)
+                  : op.kind === "fdw"
+                    ? fdwEvidence(op)
+                    : objectEvidence(ctx, op);
       blocks.push(
         `-- Operation ${index + 1}: ${describeOperation(ctx, op).replace(/[\r\n]/g, " ")}\n${wrap({ kind: op.kind, object: op.object || null, action: op.action || "grant", description: describeOperation(ctx, op) }, query)}`,
       );
@@ -311,7 +323,7 @@ export function generateVerification(ctx, operations) {
 -- Default ACLs report configuration per creator: global or built-in defaults plus additive schema entries for the exact recipient, not future-object execution tests.
 -- Catalog access/visibility can limit evidence. Empty schema inventories do not prove remote/import completeness.
 -- FDW mappings report presence only: remote usernames, credentials, connection options, TLS, remote rights and column mappings are NOT inspected.
--- CASCADE impacts on unrelated grantees, RLS, SECURITY DEFINER behavior, and remote authorization are not audited.${operations.some((op) => op.kind === "group" && op.login === true) ? "\n-- Login roles report attributes only. Passwords are never read or compared, and none appear in this script." : ""}
+-- CASCADE impacts on unrelated grantees, RLS, SECURITY DEFINER behavior, and remote authorization are not audited.${operations.some((op) => (op.kind === "group" && op.login === true) || (op.kind === "role" && op.who === "login")) ? "\n-- Login roles report attributes only. Passwords are never read or compared, and none appear in this script." : ""}
 \nSELECT pg_catalog.current_database() AS connected_database, CURRENT_USER AS inspecting_role,
  ${Number(ctx.version)} AS expected_major, pg_catalog.current_setting('server_version_num')::integer / 10000 AS actual_major;\n\n${blocks.join("\n\n")}\n`,
   };

@@ -1,7 +1,8 @@
-const CACHE = "pg-role-grantor-v10";
+const CACHE = "pg-role-grantor-v11";
 const ASSETS = [
   "./",
   "./index.html",
+  "./whats-new.html",
   "./style.css",
   "./icon.svg",
   "./src/catalog.js",
@@ -14,6 +15,11 @@ const ASSETS = [
   "./src/form-fields.js",
   "./src/fdw-form.js",
   "./src/password.js",
+  "./src/highlight.js",
+  "./src/theme.js",
+  "./src/main.js",
+  "./src/wizard.js",
+  "./src/wizard-plan.js",
 ];
 self.addEventListener("install", (event) =>
   event.waitUntil(
