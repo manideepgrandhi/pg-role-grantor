@@ -3,6 +3,7 @@
 // run phase: 0 = roles, 1 = access, 2 = group membership. The generator emits
 // phases in that order, so a role always exists before it is granted anything.
 import { names } from "./sql-input.js";
+import { offboardPlan } from "./offboard.js";
 const fail = (message) => {
   throw new Error(message);
 };
@@ -10,6 +11,7 @@ export const WHO = {
   login: "New login user",
   group: "New group (NOLOGIN)",
   existing: "Existing role",
+  remove: "Remove a login",
 };
 export const LEVELS = {
   read: {
@@ -164,6 +166,8 @@ function expandShared(ctx, op, name) {
     fail("The owner group cannot also be one of the logins that share it.");
   const reassign = op.reassign !== false;
   const owners = names(op.owners, true);
+  const move = op.move ?? "schemas";
+  if (!["schemas", "all"].includes(move)) fail("Invalid move choice.");
   if (reassign && !owners.length)
     fail(
       "Name the current owner role(s) whose objects move, or untick REASSIGN OWNED.",
@@ -226,11 +230,16 @@ function expandShared(ctx, op, name) {
     members: [name, ...sharers],
     ...(ctx.version >= 16 ? { inherit: true, set: true } : {}),
   });
-  if (reassign) add(3, { kind: "reassign", owners, to: group, database });
+  if (reassign)
+    add(3, { kind: "reassign", owners, to: group, database, schemas, move });
   return parts;
 }
 export function expandRole(ctx, op) {
   if (!Object.hasOwn(WHO, op.who)) fail("Invalid role type.");
+  if (op.who === "remove") {
+    const plan = offboardPlan(op);
+    return [{ phase: 0, kind: "offboard", ...plan }];
+  }
   const name = names([op.name])[0];
   if (op.who !== "existing" && (RESERVED.test(name) || name === "PUBLIC"))
     fail("Choose a role name that does not start with pg_, rds or aurora.");
@@ -317,6 +326,7 @@ export function roleKinds(op) {
     return [[names([op.group])[0], op.login === true ? "login" : "group"]];
   if (op.kind === "profile") return [[names([op.group])[0], "group"]];
   if (op.kind === "role") {
+    if (op.who === "remove") return [];
     const out = names(op.groups, true).map((g) => [g, "group"]);
     if (op.level === "shared") {
       out.push([names([op.ownerGroup])[0], "group"]);
@@ -334,7 +344,9 @@ export function roleKinds(op) {
 export function roleTitle(op) {
   const name = String(op.name ?? "").trim();
   const groups = names(op.groups, true);
+  if (op.who === "remove")
+    return `${name} (remove a login): objects go to ${String(op.takeover ?? "").trim()}; databases ${names(op.databases, true).join(", ")}; DROP ROLE at the end`;
   if (op.level === "shared")
-    return `${name} (${WHO[op.who]?.toLowerCase()}): Shared owner group ${String(op.ownerGroup ?? "").trim()} with ${[...new Set([name, ...names(op.sharers, true)])].join(", ")} on ${names(op.schemas, true).join(", ")} in ${String(op.database ?? "").trim()}${op.reassign !== false ? `; REASSIGN OWNED BY ${names(op.owners, true).join(", ")}` : "; no REASSIGN OWNED"}${op.defaults ? ", with default privileges" : ""}`;
+    return `${name} (${WHO[op.who]?.toLowerCase()}): Shared owner group ${String(op.ownerGroup ?? "").trim()} with ${[...new Set([name, ...names(op.sharers, true)])].join(", ")} on ${names(op.schemas, true).join(", ")} in ${String(op.database ?? "").trim()}${op.reassign !== false ? (op.move === "all" ? `; REASSIGN OWNED BY ${names(op.owners, true).join(", ")} (everything in the database)` : `; move objects owned by ${names(op.owners, true).join(", ")} (chosen schemas)`) : "; no ownership move"}${op.defaults ? ", with default privileges" : ""}`;
   return `${name} (${WHO[op.who]?.toLowerCase() ?? "role"}): ${LEVELS[op.level]?.title ?? op.level} on ${names(op.schemas, true).join(", ")} in ${String(op.database ?? "").trim()}${op.defaults ? ", with default privileges" : ""}${groups.length ? `; joins ${groups.join(", ")}` : ""}`;
 }

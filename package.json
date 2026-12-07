@@ -17,6 +17,7 @@
     "test:simplify-ui": "node tests/simplify-browser.cjs",
     "test:wizard-postgres": "node tests/wizard-postgres.js",
     "test:shared-owner-postgres": "node tests/shared-owner-postgres.js",
+    "test:v13-postgres": "node tests/v13-postgres.js",
     "test:wizard-ui": "node tests/wizard-browser.cjs"
   },
   "description": "Offline PostgreSQL and Aurora PostgreSQL privilege script generator"

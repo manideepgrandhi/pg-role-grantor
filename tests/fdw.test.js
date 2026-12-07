@@ -212,4 +212,11 @@ test("checked-in SQL examples match the generator and keep only placeholders", a
       readFileSync(new URL(`../examples/${file}`, import.meta.url), "utf8"),
       generate(context, operations).sql,
     );
+  const { EXAMPLE_UNDO_PLANS } = await import("../examples/generate.js");
+  const { generateUndo } = await import("../src/generator.js");
+  for (const [file, operations] of Object.entries(EXAMPLE_UNDO_PLANS))
+    assert.equal(
+      readFileSync(new URL(`../examples/${file}`, import.meta.url), "utf8"),
+      generateUndo(context, operations).sql,
+    );
 });
