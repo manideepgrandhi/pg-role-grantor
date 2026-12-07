@@ -275,6 +275,13 @@ function requireEvidence(op) {
   return `SELECT wanted.name AS role_name, CASE WHEN r.oid IS NULL THEN 'MISSING_ROLE' ELSE 'ROLE_EXISTS' END AS status, r.rolcanlogin
 FROM (VALUES ${values(names(op.roles))}) wanted(name) LEFT JOIN pg_catalog.pg_roles r ON r.rolname=wanted.name`;
 }
+function offboardEvidence(op) {
+  return `SELECT ${l(names([op.login])[0])} AS login, r.oid IS NOT NULL AS role_still_exists,
+ (SELECT count(*) FROM pg_catalog.pg_stat_activity a WHERE a.usename=${l(names([op.login])[0])}) AS open_sessions,
+ (SELECT count(*) FROM pg_catalog.pg_class c WHERE c.relowner=r.oid) AS relations_still_owned_in_this_database,
+ (SELECT count(*) FROM pg_catalog.pg_auth_members m WHERE m.member=r.oid) AS memberships_left
+FROM (VALUES (1)) anchor(x) LEFT JOIN pg_catalog.pg_roles r ON r.rolname=${l(names([op.login])[0])}`;
+}
 function reassignEvidence(op) {
   return `SELECT wanted.name AS old_owner, r.oid IS NOT NULL AS role_exists,
  (SELECT count(*) FROM pg_catalog.pg_class c WHERE c.relowner=r.oid) AS relations_still_owned_in_this_database,
@@ -302,21 +309,23 @@ export function generateVerification(ctx, operations) {
   operations.forEach((original, index) =>
     expandOperation(ctx, original).forEach((op) => {
       const query =
-        op.kind === "reassign"
-          ? reassignEvidence(op)
-          : op.kind === "require"
-            ? requireEvidence(op)
-            : op.kind === "schemaOwner"
-              ? ownerEvidence(op)
-              : op.kind === "group"
-                ? groupEvidence(op)
-                : op.kind === "membership"
-                  ? membershipEvidence(ctx, op)
-                  : op.kind === "default"
-                    ? defaultEvidence(ctx, op)
-                    : op.kind === "fdw"
-                      ? fdwEvidence(op)
-                      : objectEvidence(ctx, op);
+        op.kind === "offboard"
+          ? offboardEvidence(op)
+          : op.kind === "reassign"
+            ? reassignEvidence(op)
+            : op.kind === "require"
+              ? requireEvidence(op)
+              : op.kind === "schemaOwner"
+                ? ownerEvidence(op)
+                : op.kind === "group"
+                  ? groupEvidence(op)
+                  : op.kind === "membership"
+                    ? membershipEvidence(ctx, op)
+                    : op.kind === "default"
+                      ? defaultEvidence(ctx, op)
+                      : op.kind === "fdw"
+                        ? fdwEvidence(op)
+                        : objectEvidence(ctx, op);
       blocks.push(
         `-- Operation ${index + 1}: ${describeOperation(ctx, op).replace(/[\r\n]/g, " ")}\n${wrap({ kind: op.kind, object: op.object || null, action: op.action || "grant", description: describeOperation(ctx, op) }, query)}`,
       );

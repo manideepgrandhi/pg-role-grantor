@@ -152,14 +152,21 @@ COMMIT;
 
 Objects in schema `app` are owned by the login `abc`, and `xyz` needs to ALTER and DROP them. PostgreSQL only lets the owner (or a member of the owning role) do that, so the objects move to a NOLOGIN group that both logins belong to.
 
-| Step             | Choice                                                                                                                                                                |
-| ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1. Who           | **Existing role**, `abc`                                                                                                                                              |
-| 2. What access   | **Shared owner group**, database `appdb`, schema `app`, owner group `app_owner`, logins that share it `xyz`, current owner `abc` (REASSIGN OWNED ticked, the default) |
-| 3. Add to groups | skip                                                                                                                                                                  |
-| 4. Review        | **Copy SQL** or **Download .sql**                                                                                                                                     |
+| Step             | Choice                                                                                                                                                     |
+| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1. Who           | **Existing role**, `abc`                                                                                                                                   |
+| 2. What access   | **Shared owner group**, database `appdb`, schema `app`, owner group `app_owner`, logins that share it `xyz`, current owner `abc`, **Move: Chosen schemas** |
+| 3. Add to groups | skip                                                                                                                                                       |
+| 4. Review        | tabs **Script** and **Undo**, each with **Copy** and **Download .sql**                                                                                     |
 
-The script creates `app_owner` if missing, gives it CONNECT on the database and USAGE + CREATE on the schema, makes `abc` and `xyz` members, then moves everything `abc` owns to `app_owner`. On PostgreSQL 14 and 15 the membership is a plain `GRANT "app_owner" TO "abc", "xyz";`. Sample output for PostgreSQL 17 ([full file](examples/wizard-shared-owner.sql), header comments left out):
+The script creates `app_owner` if missing, gives it CONNECT on the database and USAGE + CREATE on the schema, makes `abc` and `xyz` members, then moves the objects `abc` owns. On PostgreSQL 14 and 15 the membership is a plain `GRANT "app_owner" TO "abc", "xyz";`.
+
+**Move** has two choices under the schema list:
+
+- **Chosen schemas** (default). The script changes the owner object by object, built from the catalog when it runs: tables, views, materialized views, sequences, functions, procedures, types, domains and the schema itself, only in the schemas you listed. Extension members are skipped, and a sequence owned by a column follows its table.
+- **Everything**. `REASSIGN OWNED BY "abc" TO "app_owner";` moves every object `abc` owns in the connected database, in all schemas, plus any database or tablespace it owns. Sample: [wizard-shared-owner-everything.sql](examples/wizard-shared-owner-everything.sql).
+
+Either way the script does three things on its own, with no extra controls: it lists what the old owner owns by schema and type (the read-only pre-check, with a `moved_by_this_script` column), it sets `lock_timeout` to 5 seconds for the transaction so it fails instead of waiting behind a busy table, and it prints a WARNING at run time for each SECURITY DEFINER function and row level security table that changes owner. Sample output for PostgreSQL 17 ([full file](examples/wizard-shared-owner.sql), header comments left out, the helper view shortened):
 
 ```sql
 BEGIN;
@@ -196,17 +203,191 @@ GRANT USAGE, CREATE ON SCHEMA "app" TO "app_owner";
 
 GRANT "app_owner" TO "abc", "xyz" WITH INHERIT TRUE, SET TRUE;
 
-REASSIGN OWNED BY "abc" TO "app_owner";
+-- Helper view (temporary, dropped below): everything these roles own in this database.
+
+CREATE TEMP VIEW grantor_objects AS
+  ... every table, view, sequence, function, type and schema these roles own,
+      with its schema, type, owner and whether it is an extension member ...;
+
+-- Pre-check (read-only): what "abc" own in this database, by schema and type.
+-- moved_by_this_script = rows that change owner to "app_owner" below.
+SELECT schema, type, owner, count(*) AS objects,
+  count(*) FILTER (WHERE NOT ext AND NOT dependent AND schema = ANY(ARRAY[E'app']::text[])) AS moved_by_this_script
+FROM pg_temp.grantor_objects GROUP BY schema, type, owner ORDER BY schema, type, owner;
+
+-- WARNING: SECURITY DEFINER functions run with their owner's rights, and an owner bypasses row level
+-- security on its own tables (unless FORCE ROW LEVEL SECURITY is set). Moving them changes whose rights apply.
+-- The block below prints each one that will change owner as a WARNING.
+DO $risk$
+DECLARE r record;
+BEGIN
+  FOR r IN
+    SELECT type, name, owner, secdef, rls FROM pg_temp.grantor_objects WHERE (secdef OR rls) AND NOT ext AND NOT dependent AND schema = ANY(ARRAY[E'app']::text[]) ORDER BY schema, name
+  LOOP
+    IF r.secdef THEN
+      RAISE WARNING 'SECURITY DEFINER % % runs with the owner''s rights: after the move that is %, not %.', r.type, r.name, E'app_owner', r.owner;
+    END IF;
+    IF r.rls THEN
+      RAISE WARNING 'Row level security is on for % %: the owner bypasses it unless FORCE ROW LEVEL SECURITY is set, so % will bypass its policies.', r.type, r.name, E'app_owner';
+    END IF;
+  END LOOP;
+END;
+$risk$;
+
+SET LOCAL lock_timeout = '5s';
+
+DO $move$
+DECLARE r record; moved integer := 0;
+BEGIN
+  FOR r IN
+    SELECT ddl, name FROM pg_temp.grantor_objects WHERE NOT ext AND NOT dependent AND schema = ANY(ARRAY[E'app']::text[])
+    ORDER BY CASE ddl WHEN 'SCHEMA' THEN 2 ELSE 1 END, schema, name
+  LOOP
+    EXECUTE pg_catalog.format('ALTER %s %s OWNER TO %I', r.ddl, r.name, E'app_owner');
+    moved := moved + 1;
+  END LOOP;
+  RAISE NOTICE 'Moved % object(s) to %', moved, E'app_owner';
+END;
+$move$;
+
+DROP VIEW pg_temp.grantor_objects;
 
 COMMIT;
 ```
 
 Things to know before you run it:
 
-- `REASSIGN OWNED` runs per database. It moves **every** object `abc` owns in the connected database, in all schemas and not only `app`, and any database or tablespace `abc` owns. Privileges granted to `abc` are not moved. Connect to the right database first, or untick the box to only create the group and memberships.
+- Chosen schemas leaves objects in other schemas, and any database or tablespace `abc` owns, with `abc`. Everything moves them too. Neither moves privileges granted to `abc`. Both run per database, so connect to the right database first.
 - Objects either login creates later are owned by that login unless it runs `SET ROLE app_owner;` first. Tick default privileges to give the group access to objects the logins create without `SET ROLE`; that gives access, not ownership.
 - On RDS and Aurora the user running the script is not a superuser. It must be a member of the current owner (`abc`) first (`GRANT abc TO admin_user` with INHERIT and SET on PostgreSQL 16 and later). Membership of `app_owner` then comes through the logins the script adds to it.
-- Rerunning is safe: the group is created only if missing, the memberships repeat harmlessly, and `REASSIGN OWNED` finds nothing left to move.
+- Rerunning is safe: the group is created only if missing, the memberships repeat harmlessly, and the move finds nothing left to do.
+
+## Wizard: undo a script
+
+In **Review**, the **Undo** tab shows a second script with its own **Copy undo SQL** and **Download .sql**. It reverses each step of the script, last step first: objects move back to the first listed owner, memberships and grants are revoked, default privileges are revoked, and a role the script may have created is dropped only if it owns nothing and holds no privileges (otherwise a NOTICE says it stayed). Undo for the shared owner example ([full file](examples/wizard-shared-owner-undo.sql), header comments left out):
+
+```sql
+BEGIN;
+
+SET LOCAL lock_timeout = '5s';
+-- Helper view (temporary, dropped below): everything these roles own in this database.
+
+CREATE TEMP VIEW grantor_objects AS
+  ... every table, view, sequence, function, type and schema these roles own,
+      with its schema, type, owner and whether it is an extension member ...;
+
+DO $move$ ... ALTER ... OWNER TO "abc" for each object the group owns in "app" ... $move$;
+
+DROP VIEW pg_temp.grantor_objects;
+
+REVOKE "app_owner" FROM "abc", "xyz" RESTRICT;
+
+REVOKE USAGE, CREATE ON SCHEMA "app" FROM "app_owner" RESTRICT;
+
+REVOKE CONNECT ON DATABASE "appdb" FROM "app_owner" RESTRICT;
+
+DO $undo$
+BEGIN
+  DROP ROLE "app_owner";
+EXCEPTION
+  WHEN undefined_object THEN NULL;
+  WHEN dependent_objects_still_exist THEN
+    RAISE NOTICE 'Role % still owns objects or holds privileges, so it was not dropped.', E'app_owner';
+END;
+$undo$;
+
+COMMIT;
+```
+
+Undo cannot know what existed before the script ran, so a grant, membership or role that was already there is revoked or dropped too. Everything the group owns in the chosen schemas goes back, including objects created for the group since. With several current owners, all go back to the first. It is not meant to be run twice: the second run stops at the first revoke because the group is gone. The wizard steps are unchanged.
+
+## Wizard: remove a login
+
+On step 1, choose **Remove a login** beside the create options. Enter the login (`leaver`), who takes over its objects (`app_owner`) and the databases to clean up (`appdb`, `otherdb`). Steps 2 and 3 are skipped. The script has one section per database, then one `DROP ROLE` at the end because roles are cluster-wide. Run it with psql: each section starts with `\connect`. Sample output ([full file](examples/wizard-remove-login.sql), header comments left out, second database shortened):
+
+```sql
+DO $grantor$
+BEGIN
+  IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = E'leaver') THEN
+    RAISE EXCEPTION E'Role leaver does not exist (already removed?)';
+  END IF;
+END;
+$grantor$;
+
+DO $grantor$
+BEGIN
+  IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = E'app_owner') THEN
+    RAISE EXCEPTION 'Required role does not exist';
+  END IF;
+END;
+$grantor$;
+
+\connect "appdb"
+BEGIN;
+
+-- 1. Active sessions. pg_stat_activity shows other users' sessions only to superusers
+--    and members of pg_read_all_stats.
+SELECT pid, application_name, client_addr, state, backend_start
+FROM pg_catalog.pg_stat_activity WHERE usename = E'leaver';
+-- To disconnect them: SELECT pg_catalog.pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity WHERE usename = E'leaver';
+DO $sessions$
+DECLARE n integer;
+BEGIN
+  SELECT count(*) INTO n FROM pg_catalog.pg_stat_activity WHERE usename = E'leaver';
+  IF n > 0 THEN
+    RAISE WARNING '% has % open session(s). Existing connections keep their rights until they end: disconnect them (see above) before you rely on the removal.', E'leaver', n;
+  END IF;
+END;
+$sessions$;
+
+-- 2. Revoke group memberships (cluster-wide) and its privileges on this database.
+DO $memberships$
+DECLARE r record;
+BEGIN
+  FOR r IN SELECT g.rolname FROM pg_catalog.pg_auth_members m JOIN pg_catalog.pg_roles g ON g.oid = m.roleid JOIN pg_catalog.pg_roles u ON u.oid = m.member WHERE u.rolname = E'leaver'
+  LOOP
+    EXECUTE pg_catalog.format('REVOKE %I FROM %I', r.rolname, E'leaver');
+  END LOOP;
+END;
+$memberships$;
+REVOKE ALL PRIVILEGES ON DATABASE "appdb" FROM "leaver";
+
+-- Helper view (temporary, dropped below): everything these roles own in this database.
+
+CREATE TEMP VIEW grantor_objects AS
+  ... every table, view, sequence, function, type and schema these roles own,
+      with its schema, type, owner and whether it is an extension member ...;
+
+-- Pre-check (read-only): lists what "leaver" owns here, by schema and type.
+SELECT schema, type, owner, count(*) AS objects, ... FROM pg_temp.grantor_objects GROUP BY ...;
+
+DROP VIEW pg_temp.grantor_objects;
+
+-- 3. Move everything "leaver" owns in this database (all schemas) to "app_owner".
+SET LOCAL lock_timeout = '5s';
+REASSIGN OWNED BY "leaver" TO "app_owner";
+
+-- 4. Clear the privileges and default privileges "leaver" still holds here. It owns nothing now,
+--    so this drops no objects.
+DROP OWNED BY "leaver";
+
+COMMIT;
+
+\connect "otherdb"
+... the same four steps for otherdb ...
+COMMIT;
+
+-- 5. Cluster-wide, after every database: the role must be empty.
+--    This must return no rows. A row names a database that still needs its own section above.
+SELECT d.datname AS database_with_leftovers, count(*) AS dependencies
+FROM pg_catalog.pg_shdepend s JOIN pg_catalog.pg_database d ON d.oid = s.dbid
+WHERE s.refclassid = 'pg_catalog.pg_authid'::regclass
+  AND s.refobjid = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = E'leaver')
+GROUP BY d.datname;
+DROP ROLE "leaver";
+```
+
+Each database section lists the login's open sessions and warns about them (existing connections keep their rights until they end; the script shows how to disconnect them), revokes its memberships and privileges on the database, moves everything it owns in that database to the new owner, and clears the privileges it still holds with `DROP OWNED BY`, which drops nothing because it owns nothing by then. The check before `DROP ROLE` must return no rows; a row names a database that needs its own section. On RDS and Aurora the user running the script must be a member of the login (and of the new owner), because `rds_superuser` is not a superuser. A removal cannot be undone by script: the Undo tab says so. Running it again after success stops at the first check, because the login is gone.
 
 ## Wizard: a name clash is stopped before you run anything
 

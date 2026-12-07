@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { generate, checkClashes } from "../src/generator.js";
+import { generate, generateUndo, checkClashes } from "../src/generator.js";
 import { generateVerification } from "../src/verification.js";
 import { summarize } from "../src/plan-review.js";
 import { expandRole, levelGrants, LEVELS } from "../src/wizard-plan.js";
@@ -338,6 +338,7 @@ const shared = (extra) =>
     ownerGroup: "app_owner",
     sharers: ["xyz"],
     owners: ["abc"],
+    move: "all",
     ...extra,
   });
 test("shared owner group: group, memberships (16+ options), REASSIGN last, RDS warning on top", () => {
@@ -395,5 +396,73 @@ test("shared owner group: clash check and input checks still apply", () => {
   assert.throws(
     () => sql([shared({ sharers: ["rds_superuser"] })]),
     /not pg_, rds or aurora/,
+  );
+});
+
+// v13: safe move, undo, offboard.
+test("move chosen schemas is the default: pre-check, lock timeout, catalog-driven ALTER OWNER, no REASSIGN", () => {
+  const out = sql([shared({ move: undefined })]);
+  assert.doesNotMatch(out, /REASSIGN OWNED BY "abc"/);
+  assert.match(out, /SET LOCAL lock_timeout = '5s';/);
+  assert.match(out, /-- Pre-check \(read-only\)/);
+  assert.match(out, /ALTER %s %s OWNER TO %I/);
+  assert.match(out, /d\.deptype = 'e'/);
+  assert.match(out, /schema = ANY\(ARRAY\[E'app'\]::text\[\]\)/);
+  assert.match(out, /RAISE WARNING 'SECURITY DEFINER/);
+  before(out, "SET LOCAL lock_timeout", "DO $move$");
+  before(out, 'GRANT "app_owner" TO', "DO $move$");
+  const all = sql([shared({ move: "all" })]);
+  assert.match(all, /REASSIGN OWNED BY "abc" TO "app_owner";/);
+  assert.match(all, /SET LOCAL lock_timeout/);
+  assert.throws(() => sql([shared({ move: "x" })]), /Invalid move choice/);
+});
+test("undo reverses the steps last first and drops roles only if empty", () => {
+  const out = generateUndo(ctx, [
+    shared({ defaults: true, move: "schemas" }),
+  ]).sql;
+  before(out, "Moved back", 'REVOKE "app_owner" FROM "abc", "xyz"');
+  before(out, 'REVOKE "app_owner" FROM', "REVOKE CONNECT ON DATABASE");
+  before(out, "REVOKE CONNECT ON DATABASE", "DROP ROLE");
+  assert.match(out, /WHEN dependent_objects_still_exist/);
+  assert.match(
+    out,
+    /ALTER DEFAULT PRIVILEGES FOR ROLE .* REVOKE ALL PRIVILEGES ON TABLES/s,
+  );
+  assert.doesNotMatch(out, /CREATE ROLE/);
+  const everything = generateUndo(ctx, [shared({ move: "all" })]).sql;
+  assert.match(everything, /REASSIGN OWNED BY "app_owner" TO "abc";/);
+  const wiz = generateUndo(ctx, [role({})]).sql;
+  assert.match(wiz, /DROP ROLE "app_user"/);
+  assert.match(
+    generateUndo(ctx, [offboard()]).sql,
+    /cannot be undone by a script/,
+  );
+});
+const offboard = (extra) => ({
+  kind: "role",
+  who: "remove",
+  name: "leaver",
+  takeover: "app_owner",
+  databases: ["appdb", "otherdb"],
+  ...extra,
+});
+test("remove a login: per database sections, DROP OWNED, DROP ROLE last", () => {
+  const out = sql([offboard()]);
+  before(out, '\\connect "appdb"', '\\connect "otherdb"');
+  before(out, "pg_stat_activity", 'REASSIGN OWNED BY "leaver" TO "app_owner"');
+  before(out, "REASSIGN OWNED BY", 'DROP OWNED BY "leaver"');
+  before(out, '\\connect "otherdb"', 'DROP ROLE "leaver";');
+  assert.equal(out.split('\nDROP ROLE "leaver";').length, 2);
+  assert.match(out, /psql/);
+  assert.throws(() => sql([offboard({ takeover: "leaver" })]), /must differ/);
+  assert.throws(
+    () => sql([offboard({ databases: [] })]),
+    /Enter at least one name/,
+  );
+  assert.throws(() => sql([offboard(), role({})]), /its own script/);
+  assert.throws(() => sql([offboard({ name: "pg_monitor" })]), /pg_/);
+  assert.match(
+    generateVerification(ctx, [offboard()]).sql,
+    /role_still_exists/,
   );
 });

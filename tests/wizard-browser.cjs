@@ -276,6 +276,15 @@ const path = require("node:path");
       path: path.join(artifacts, "wizard-shared-step2.png"),
       fullPage: true,
     });
+    // The Move choice: chosen schemas is the default, Everything is REASSIGN OWNED.
+    check(
+      await page.$eval("input[name=wiz-move][value=schemas]", (e) => e.checked),
+      true,
+    );
+    check(
+      await page.$$eval("[name=wiz-move]", (els) => els.map((e) => e.value)),
+      ["schemas", "all"],
+    );
     await next();
     await next();
     out = await sql();
@@ -285,7 +294,12 @@ const path = require("node:path");
       ),
       true,
     );
-    check(out.includes('REASSIGN OWNED BY "abc" TO "app_owner";'), true);
+    check(out.includes("REASSIGN OWNED BY"), false);
+    check(out.includes("SET LOCAL lock_timeout = '5s';"), true);
+    check(out.includes("-- Pre-check (read-only)"), true);
+    check(out.includes("ALTER %s %s OWNER TO %I"), true);
+    check(out.includes("RAISE WARNING 'SECURITY DEFINER"), true);
+    check(out.includes("schema = ANY(ARRAY[E'app']::text[])"), true);
     check(out.includes('CREATE ROLE "app_owner" NOLOGIN'), true);
     check(
       out.includes('GRANT USAGE, CREATE ON SCHEMA "app" TO "app_owner";'),
@@ -293,13 +307,10 @@ const path = require("node:path");
     );
     check(out.indexOf("-- RDS / Aurora") < out.indexOf("BEGIN;"), true);
     check(out.includes("-- Before CREATE, run SET ROLE app_owner;"), true);
-    check(
-      out.indexOf('GRANT "app_owner" TO') < out.indexOf("REASSIGN OWNED BY"),
-      true,
-    );
+    check(out.indexOf('GRANT "app_owner" TO') < out.indexOf("DO $move$"), true);
     check(
       (await text("#wiz-roles")).includes(
-        "Shared owner group app_owner with abc, xyz on app in appdb",
+        "Shared owner group app_owner with abc, xyz on app in appdb; move objects owned by abc (chosen schemas)",
       ),
       true,
     );
@@ -310,13 +321,71 @@ const path = require("node:path");
     await page.select("#version", "14");
     check((await sql()).includes('GRANT "app_owner" TO "abc", "xyz";'), true);
     await page.select("#version", "17");
-    // REASSIGN off: the owners field goes away and the statement is gone.
+
+    // Script | Undo tabs: own file name, own Copy and Download.
+    check(
+      await page.$$eval("[role=tab]", (els) => els.map((e) => e.textContent)),
+      ["Script", "Undo"],
+    );
+    check(
+      await page.$eval("#wiz-tab-script", (e) =>
+        e.getAttribute("aria-selected"),
+      ),
+      "true",
+    );
+    check(await text("#wiz-panel .file-label"), "permission-plan.sql");
+    const script = await sql();
+    await page.click("#wiz-tab-undo");
+    check(
+      await page.$eval("#wiz-tab-undo", (e) => e.getAttribute("aria-selected")),
+      "true",
+    );
+    check(await text("#wiz-panel .file-label"), "permission-undo.sql");
+    check(await text("#wiz-copy"), "Copy undo SQL");
+    const undoSql = await sql();
+    check(undoSql.includes("| UNDO |"), true);
+    check(undoSql.includes('REVOKE "app_owner" FROM "abc", "xyz"'), true);
+    check(undoSql.includes("Moved back"), true);
+    check(undoSql.includes('DROP ROLE "app_owner";'), true);
+    check(
+      undoSql.indexOf("Moved back") <
+        undoSql.indexOf('REVOKE "app_owner" FROM "abc"'),
+      true,
+    );
+    await page.click("#wiz-copy");
+    check(await page.evaluate(() => navigator.clipboard.readText()), undoSql);
+    check(await text("#wiz-status"), "Undo SQL copied to clipboard.");
+    await page.screenshot({
+      path: path.join(artifacts, "wizard-shared-undo-tab.png"),
+      fullPage: true,
+    });
+    await page.click("#wiz-tab-script");
+    await page.click("#wiz-copy");
+    check(await page.evaluate(() => navigator.clipboard.readText()), script);
+
+    // Everything = REASSIGN OWNED.
+    await page.click("[data-go='2']");
+    await page.click("input[name=wiz-move][value=all]");
+    await next();
+    await next();
+    out = await sql();
+    check(out.includes('REASSIGN OWNED BY "abc" TO "app_owner";'), true);
+    check(out.includes("DO $move$"), false);
+    check(out.includes("SET LOCAL lock_timeout = '5s';"), true);
+    check(
+      out.indexOf('GRANT "app_owner" TO') < out.indexOf("REASSIGN OWNED BY"),
+      true,
+    );
+    // Move off: the Move choice and the owners field go away and no move is emitted.
     await page.click("[data-go='2']");
     await page.click("#wiz-reassign");
     check(await page.$("#wiz-owners-in"), null);
+    check(await page.$("[name=wiz-move]"), null);
     await next();
     await next();
-    check((await sql()).includes("REASSIGN OWNED BY"), false);
+    out = await sql();
+    check(out.includes("REASSIGN OWNED BY"), false);
+    check(out.includes("DO $move$"), false);
     // Clash with a LOGIN named like the group.
     await page.click("#wiz-add-role");
     await page.click("[data-who=login]");
@@ -327,6 +396,69 @@ const path = require("node:path");
       ),
       true,
     );
+
+    // Remove a login: a fourth choice on step 1, steps 2 and 3 skipped.
+    await page.goto(url, { waitUntil: "networkidle0" });
+    check(
+      await page.$$eval("[data-who]", (els) => els.map((e) => e.dataset.who)),
+      ["login", "group", "existing", "remove"],
+    );
+    await page.click("[data-who=remove]");
+    check(await page.$("#wiz-password"), null);
+    check(await text("label[for=wiz-name]"), "Login to remove");
+    check(await visible("#wiz-takeover"), true);
+    check(await text("#wiz-next"), "Review SQL →");
+    check(await page.$$eval(".wiz-steps li.skipped", (els) => els.length), 2);
+    check(
+      await page.$$eval(".wiz-steps li.skipped button", (els) =>
+        els.every((e) => e.disabled),
+      ),
+      true,
+    );
+    await next();
+    check((await text("#wiz-message")).includes("Enter a role name"), true);
+    check(
+      (await text("#wiz-message")).includes("Add at least one database"),
+      true,
+    );
+    await type("#wiz-name", "leaver");
+    await type("#wiz-takeover", "leaver");
+    await next();
+    check(
+      (await text("#wiz-message")).includes("must differ from the login"),
+      true,
+    );
+    await type("#wiz-takeover", "app_owner");
+    await tag("databases", "appdb");
+    await tag("databases", "otherdb");
+    await page.screenshot({
+      path: path.join(artifacts, "wizard-remove-step1.png"),
+      fullPage: true,
+    });
+    await next();
+    check((await step()).includes("Review"), true);
+    check(await page.$("#wiz-add-role"), null);
+    out = await sql();
+    check(out.includes('\\connect "appdb"'), true);
+    check(out.includes('\\connect "otherdb"'), true);
+    check(out.includes('REASSIGN OWNED BY "leaver" TO "app_owner";'), true);
+    check(out.includes('DROP OWNED BY "leaver";'), true);
+    check(out.includes("pg_stat_activity"), true);
+    check(
+      out.lastIndexOf('DROP ROLE "leaver";') > out.lastIndexOf("\\connect"),
+      true,
+    );
+    check(
+      (await text("#wiz-roles")).includes(
+        "leaver (remove a login): objects go to app_owner; databases appdb, otherdb",
+      ),
+      true,
+    );
+    await page.click("#wiz-tab-undo");
+    check((await sql()).includes("cannot be undone by a script"), true);
+    await page.click("#wiz-back");
+    check((await step()).includes("Who"), true);
+    check(await page.$eval("#wiz-takeover", (e) => e.value), "app_owner");
 
     // Theme: switch persists in the shared mg-theme key and survives reload.
     check(await page.$eval("html", (e) => e.dataset.themePref), "auto");
@@ -389,7 +521,7 @@ const path = require("node:path");
     check(external, []);
     check(errors, []);
     console.log(
-      `PASS: ${checks} wizard browser checks on ${await browser.version()}. Steps and validation, login + Developer SQL in one run, groups and PG14/17 membership, clash message and recovery, existing role + Execute, the Shared owner group card (validation, SQL, PG14 syntax, REASSIGN off, clash), copy, theme switch with the shared mg-theme key, More with the full builder, mobile layout, no external requests.`,
+      `PASS: ${checks} wizard browser checks on ${await browser.version()}. Steps and validation, login + Developer SQL in one run, groups and PG14/17 membership, clash message and recovery, existing role + Execute, the Shared owner group card (validation, Move choice, SQL, PG14 syntax, move off, clash), Script and Undo tabs, Remove a login, copy, theme switch with the shared mg-theme key, More with the full builder, mobile layout, no external requests.`,
     );
   } finally {
     await browser.close();

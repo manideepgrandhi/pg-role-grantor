@@ -2,7 +2,7 @@
 // It builds `role` operations and hands them to the same generator, review
 // and verification code the full builder uses.
 import { esc } from "./form-fields.js";
-import { generate, checkClashes } from "./generator.js";
+import { generate, generateUndo, checkClashes } from "./generator.js";
 import { generateVerification } from "./verification.js";
 import { names } from "./sql-input.js";
 import { generatePassword } from "./password.js";
@@ -21,6 +21,7 @@ const WHO_HELP = {
   login: "A person or app that signs in. Gets a password.",
   group: "A reusable set of permissions. Cannot sign in.",
   existing: "Grant to a role that is already in the cluster.",
+  remove: "Take a login out: hand its objects to another role, then drop it.",
 };
 const TYPE_LABEL = {
   database: "Database",
@@ -52,11 +53,22 @@ const blank = (keep = {}) => ({
   sharers: [],
   owners: [],
   reassign: true,
+  move: "schemas",
+  takeover: "",
+  databases: [],
   groups: [],
   createGroups: true,
 });
-const S = { step: 1, reached: 1, cur: blank(), roles: [], show: false };
+const S = {
+  step: 1,
+  reached: 1,
+  cur: blank(),
+  roles: [],
+  show: false,
+  tab: "script",
+};
 let latest = "",
+  undo = "",
   verification = "";
 const context = () => ({
   platform: $("platform").value,
@@ -64,6 +76,14 @@ const context = () => ({
 });
 // The wizard state as a generator operation.
 export function toOperation(c) {
+  if (c.who === "remove")
+    return {
+      kind: "role",
+      who: "remove",
+      name: c.name,
+      takeover: c.takeover,
+      databases: c.databases,
+    };
   return {
     kind: "role",
     who: c.who,
@@ -83,6 +103,7 @@ export function toOperation(c) {
           sharers: c.sharers,
           owners: c.owners,
           reassign: c.reassign,
+          move: c.move,
         }
       : {}),
     groups: c.groups,
@@ -106,6 +127,16 @@ function problems(c, step) {
       out.push("Choose a name that does not start with pg_, rds or aurora.");
     else if (c.name.trim() === "PUBLIC")
       out.push("PUBLIC cannot be used here.");
+    if (c.who === "remove") {
+      const t = nameProblem(c.takeover, "the role that takes over");
+      if (t) out.push(t);
+      else if (c.takeover.trim() === c.name.trim())
+        out.push("The new owner must differ from the login you remove.");
+      else if (/^(pg_|rds|aurora)/i.test(c.takeover.trim()))
+        out.push("The new owner must not start with pg_, rds or aurora.");
+      if (!c.databases.length)
+        out.push("Add at least one database where this login owns objects.");
+    }
     if (c.who === "login" && !c.password.trim())
       out.push("A login needs a password.");
     if (c.who === "login" && /[\x00-\x1f\x7f]/.test(c.password))
@@ -183,16 +214,25 @@ function cards(kind, entries, active) {
 }
 function stepWho(c) {
   return `<h2>Who gets the access?</h2><p class="description">The role you pick here receives the grants in step 2 directly, so you can create a login and give it access in one run.</p>
-<div class="pick-cards" role="group" aria-label="Role type">${cards(
+<div class="pick-cards who-cards" role="group" aria-label="Role type">${cards(
     "who",
     Object.entries(WHO).map(([k, t]) => [k, t, WHO_HELP[k]]),
     c.who,
   )}</div>
-<div class="field"><label for="wiz-name">${c.who === "existing" ? "Existing role name" : "Role name"}</label><input id="wiz-name" value="${esc(c.name)}" autocomplete="off" spellcheck="false" placeholder="${c.who === "group" ? "app_rw" : "app_user"}" aria-describedby="wiz-name-hint"><p class="hint" id="wiz-name-hint">${
+<div class="field"><label for="wiz-name">${c.who === "existing" ? "Existing role name" : c.who === "remove" ? "Login to remove" : "Role name"}</label><input id="wiz-name" value="${esc(c.name)}" autocomplete="off" spellcheck="false" placeholder="${c.who === "group" ? "app_rw" : c.who === "remove" ? "leaver" : "app_user"}" aria-describedby="wiz-name-hint"><p class="hint" id="wiz-name-hint">${
     c.who === "existing"
       ? "The script stops with a clear error if this role does not exist."
-      : "Cluster-wide. If the role already exists with other attributes (SUPERUSER, CREATEDB, the other LOGIN setting), the script stops instead of changing it."
+      : c.who === "remove"
+        ? "The login that leaves. The script stops with a clear error if it does not exist, so a second run after success is harmless."
+        : "Cluster-wide. If the role already exists with other attributes (SUPERUSER, CREATEDB, the other LOGIN setting), the script stops instead of changing it."
   }</p></div>
+${
+  c.who === "remove"
+    ? `<div class="field"><label for="wiz-takeover">Who takes over its objects</label><input id="wiz-takeover" value="${esc(c.takeover)}" autocomplete="off" spellcheck="false" placeholder="app_owner" aria-describedby="wiz-takeover-hint"><p class="hint" id="wiz-takeover-hint">An existing role, for example your shared owner group. Everything the login owns in each database below moves to it.</p></div>
+${tagField("databases", "Databases to clean up", c.databases, ["appdb"], "One section per database; the DROP ROLE comes last and fails, naming it, if a database with leftovers is missing. Press Enter or Add.", "appdb")}
+<p class="warn-note" role="note"><strong>RDS / Aurora:</strong> the user running this script must be a member of the login you remove (GRANT it to your admin user first) and of the new owner.</p>`
+    : ""
+}
 ${
   c.who === "login"
     ? `<div class="field"><label for="wiz-password">Password</label><div class="password-row"><input id="wiz-password" value="${esc(c.password)}" autocomplete="off" spellcheck="false" aria-describedby="wiz-password-hint"><button type="button" class="button small" id="wiz-regenerate">Regenerate</button></div><p class="hint" id="wiz-password-hint">16 random characters from this browser. Editable. Not saved; it appears only in the setup SQL. An existing compatible login keeps its current password.</p></div>`
@@ -220,8 +260,16 @@ function stepAccess(c) {
     extra = `<div class="shared-box"><p class="warn-note" role="note"><strong>RDS / Aurora:</strong> the user running this script must be a member of the current owner role(s): GRANT them to your admin user first, or REASSIGN OWNED fails. Membership of the new group comes through the logins this script adds to it.</p>
 <div class="field"><label for="wiz-owner-group">Owner group name</label><input id="wiz-owner-group" value="${esc(c.ownerGroup)}" autocomplete="off" spellcheck="false" placeholder="app_owner" aria-describedby="wiz-owner-group-hint"><p class="hint" id="wiz-owner-group-hint">A NOLOGIN group, created if missing. Objects owned by it can be altered or dropped by every member.</p></div>
 ${tagField("sharers", "Logins that share it", c.sharers, [], `${first} (step 1) is always a member. Add the other logins; they must already exist. Press Enter or Add.`, "xyz")}
-<div class="field"><label class="check"><input type="checkbox" id="wiz-reassign"${c.reassign ? " checked" : ""}><span>Move the current owner's existing objects to the group (REASSIGN OWNED BY … TO <span id="wiz-reassign-to">${esc(c.ownerGroup.trim() || "the group")}</span>)</span></label>
-<p class="hint">Runs per database: it moves <strong>all</strong> objects the listed roles own in the connected database, in every schema, not only the schemas above. It also moves databases or tablespaces they own. Privileges granted to them are not moved. Untick to only create the group and memberships.</p></div>
+<div class="field"><label class="check"><input type="checkbox" id="wiz-reassign"${c.reassign ? " checked" : ""}><span>Move the current owner's existing objects to <span id="wiz-reassign-to">${esc(c.ownerGroup.trim() || "the group")}</span></span></label>
+${
+  c.reassign
+    ? `<fieldset class="move-choice"><legend>Move</legend><div class="checks"><label class="check"><input type="radio" name="wiz-move" value="schemas"${c.move === "schemas" ? " checked" : ""}><span>Chosen schemas</span></label><label class="check"><input type="radio" name="wiz-move" value="all"${c.move === "all" ? " checked" : ""}><span>Everything</span></label></div><p class="hint">${
+        c.move === "all"
+          ? "REASSIGN OWNED BY …: moves <strong>all</strong> objects the roles own in the connected database, in every schema, and any database or tablespace they own. Privileges are not moved."
+          : "Changes the owner of tables, views, sequences, functions, types and the schemas above, one object at a time. Extension objects and other schemas are left alone."
+      } Runs per database. The script lists what is owned first, sets a 5 second lock timeout, and warns about SECURITY DEFINER functions and RLS tables.</p></fieldset>`
+    : `<p class="hint">Untick to only create the group and the memberships.</p>`
+}</div>
 ${c.reassign ? tagField("owners", "Current owner(s) whose objects move", c.owners, c.name.trim() && !c.owners.includes(c.name.trim()) ? [c.name.trim()] : [], "Roles that own the objects today, for example abc. They must already exist, or be the step 1 role.", "abc") : ""}</div>`;
   }
   const defaultsLabel =
@@ -266,38 +314,51 @@ ${tagField(
 function stepReview() {
   const all = [...S.roles, S.cur];
   let result,
+    undoResult,
     error = "";
   try {
     const ops = all.map(toOperation);
     result = generate(context(), ops);
     verification = generateVerification(context(), ops).sql;
     latest = result.sql;
+    undoResult = generateUndo(context(), ops);
+    undo = undoResult.sql;
   } catch (e) {
     error = e.message;
-    latest = verification = "";
+    latest = undo = verification = "";
   }
+  const showUndo = S.tab === "undo";
+  const removing = S.cur.who === "remove";
   const list = all
     .map(
       (c, i) =>
         `<li><span>${esc(roleTitle(toOperation(c)))}</span>${all.length > 1 ? `<button type="button" class="text-button" data-remove-role="${i}">Remove</button>` : ""}</li>`,
     )
     .join("");
-  return `<h2>Review and run</h2><p class="description">The SQL runs top to bottom in one transaction: roles first, then access, then group membership. It is safe to run again: roles are created only if missing and grants repeat harmlessly.</p>
-<div class="wiz-summary"><strong>This script will set up:</strong><ol id="wiz-roles">${list}</ol><button type="button" class="button small" id="wiz-add-role">Add another role to this script</button></div>
+  return `<h2>Review and run</h2><p class="description">${removing ? "Run it with psql: one section per database, each in its own transaction, then DROP ROLE once at the end. A second run stops at the first check because the login is gone." : "The SQL runs top to bottom in one transaction: roles first, then access, then group membership. It is safe to run again: roles are created only if missing and grants repeat harmlessly."}</p>
+<div class="wiz-summary"><strong>This script will set up:</strong><ol id="wiz-roles">${list}</ol>${removing ? "" : `<button type="button" class="button small" id="wiz-add-role">Add another role to this script</button>`}</div>
 ${
   error
     ? `<p class="form-error" id="wiz-error" role="alert">${esc(error)}</p>`
-    : `<div class="preview-toolbar"><span class="file-label">permission-plan.sql</span><div><button class="button small" id="wiz-copy" type="button">Copy SQL</button><button class="button small" id="wiz-download" type="button">Download .sql</button></div></div>
-<pre id="wiz-sql" tabindex="0" aria-label="Setup SQL script"><code id="wiz-sql-code">${highlight(latest)}</code></pre>
+    : `<div class="tabs" role="tablist" aria-label="Generated script"><button type="button" role="tab" id="wiz-tab-script" data-tab="script" aria-selected="${!showUndo}">Script</button><button type="button" role="tab" id="wiz-tab-undo" data-tab="undo" aria-selected="${showUndo}">Undo</button></div>
+<div class="preview-toolbar"><span class="file-label">${showUndo ? "permission-undo.sql" : "permission-plan.sql"}</span><div><button class="button small" id="wiz-copy" type="button">${showUndo ? "Copy undo SQL" : "Copy SQL"}</button><button class="button small" id="wiz-download" type="button">Download .sql</button></div></div>
+<pre id="wiz-sql" tabindex="0" role="tabpanel" aria-label="${showUndo ? "Undo SQL script" : "Setup SQL script"}"><code id="wiz-sql-code">${highlight(showUndo ? undo : latest)}</code></pre>
 <details class="verification" id="wiz-verification"><summary>Verification SQL <span class="hint">read-only, run after setup</span></summary><div class="preview-toolbar"><span class="file-label">permission-verification.sql</span><div><button class="button small" id="wiz-verify-copy" type="button">Copy verification SQL</button><button class="button small" id="wiz-verify-download" type="button">Download .sql</button></div></div><pre tabindex="0" aria-label="Read-only verification SQL script"><code id="wiz-verify-code">${highlight(verification)}</code></pre></details>
-<details class="field advanced" id="wiz-notes"><summary>Before you run this <span class="adv-count">(${result.warnings.length} notes)</span></summary><ul class="wiz-warnings">${result.warnings.map((w) => `<li>${esc(w)}</li>`).join("")}</ul></details>`
+<details class="field advanced" id="wiz-notes"><summary>Before you run this <span class="adv-count">(${(showUndo ? undoResult : result).warnings.length} notes)</span></summary><ul class="wiz-warnings">${(showUndo ? undoResult : result).warnings.map((w) => `<li>${esc(w)}</li>`).join("")}</ul></details>`
 }<p id="wiz-status" class="hint" role="status" aria-live="polite"></p>`;
 }
 function renderSteps() {
   $("wiz-steps").innerHTML = STEPS.map((title, i) => {
     const n = i + 1;
-    const state = n === S.step ? "active" : n < S.step ? "done" : "";
-    return `<li class="${state}"><button type="button" data-go="${n}"${n > S.reached ? " disabled" : ""}${n === S.step ? ' aria-current="step"' : ""}><span class="num" aria-hidden="true">${n < S.step ? "✓" : n}</span>${title}</button></li>`;
+    const skipped = S.cur.who === "remove" && (n === 2 || n === 3);
+    const state = skipped
+      ? "skipped"
+      : n === S.step
+        ? "active"
+        : n < S.step
+          ? "done"
+          : "";
+    return `<li class="${state}"><button type="button" data-go="${n}"${n > S.reached || skipped ? " disabled" : ""}${n === S.step ? ' aria-current="step"' : ""}><span class="num" aria-hidden="true">${n < S.step ? "✓" : n}</span>${title}</button></li>`;
   }).join("");
 }
 function showMessage() {
@@ -320,20 +381,27 @@ export function render() {
   ](c);
   $("wiz-back").hidden = S.step === 1;
   $("wiz-next").hidden = S.step === 4;
-  $("wiz-next").textContent = S.step === 3 ? "Review SQL →" : "Next →";
+  $("wiz-next").textContent =
+    S.step === 3 || (S.step === 1 && c.who === "remove")
+      ? "Review SQL →"
+      : "Next →";
   $("wiz-restart").hidden = S.step !== 4;
   showMessage();
 }
 function go(step) {
   S.step = step;
+  S.tab = "script";
   S.reached = Math.max(S.reached, step);
   S.show = false;
   render();
   $("wiz-panel").querySelector("h2")?.focus?.();
 }
 function tryAdvance(target) {
+  // Removing a login needs only step 1: steps 2 and 3 are skipped.
+  if (S.cur.who === "remove" && S.step === 1 && target === 2) target = 4;
   for (let s = S.step; s < target; s++)
-    if (problems(S.cur, s).length) {
+    if (S.cur.who === "remove" && (s === 2 || s === 3)) continue;
+    else if (problems(S.cur, s).length) {
       if (s !== S.step) go(s);
       S.show = true;
       showMessage();
@@ -403,8 +471,11 @@ export function initWizard() {
       else S.cur = S.roles.pop();
       render();
     } else if (t.id === "wiz-next") tryAdvance(S.step + 1);
-    else if (t.id === "wiz-back") go(S.step - 1);
-    else if (t.id === "wiz-add-role") {
+    else if (t.id === "wiz-back") go(S.cur.who === "remove" ? 1 : S.step - 1);
+    else if (t.dataset.tab) {
+      S.tab = t.dataset.tab;
+      render();
+    } else if (t.id === "wiz-add-role") {
       S.roles.push(S.cur);
       S.cur = blank({ database: S.cur.database, schemas: S.cur.schemas });
       S.reached = 1;
@@ -414,8 +485,12 @@ export function initWizard() {
       S.cur = blank();
       S.reached = 1;
       go(1);
-    } else if (t.id === "wiz-copy") copy(latest, "Setup SQL");
-    else if (t.id === "wiz-download") download(latest, "permission-plan.sql");
+    } else if (t.id === "wiz-copy")
+      S.tab === "undo" ? copy(undo, "Undo SQL") : copy(latest, "Setup SQL");
+    else if (t.id === "wiz-download")
+      S.tab === "undo"
+        ? download(undo, "permission-undo.sql")
+        : download(latest, "permission-plan.sql");
     else if (t.id === "wiz-verify-copy") copy(verification, "Verification SQL");
     else if (t.id === "wiz-verify-download")
       download(verification, "permission-verification.sql");
@@ -429,7 +504,7 @@ export function initWizard() {
     )
       return;
     e.preventDefault();
-    if (/^wiz-(schemas|groups|sharers|owners)-in$/.test(id))
+    if (/^wiz-(schemas|groups|sharers|owners|databases)-in$/.test(id))
       addTag(id.slice(4, -3), e.target.value);
     else tryAdvance(S.step + 1);
   });
@@ -440,6 +515,7 @@ export function initWizard() {
     else if (t.id === "wiz-password") c.password = t.value;
     else if (t.id === "wiz-database") c.database = t.value;
     else if (t.id === "wiz-creators") c.creators = t.value;
+    else if (t.id === "wiz-takeover") c.takeover = t.value;
     else if (t.id === "wiz-owner-group") {
       c.ownerGroup = t.value;
       const to = $("wiz-reassign-to");
@@ -459,6 +535,9 @@ export function initWizard() {
     else if (t.id === "wiz-own-schema") c.ownSchema = t.checked;
     else if (t.id === "wiz-reassign") {
       c.reassign = t.checked;
+      render();
+    } else if (t.name === "wiz-move") {
+      c.move = t.value;
       render();
     } else if (t.id === "wiz-create-groups") c.createGroups = t.checked;
     else if (t.dataset.custom)

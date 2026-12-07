@@ -1,6 +1,6 @@
 import { writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { generate } from "../src/generator.js";
+import { generate, generateUndo } from "../src/generator.js";
 const fdw = {
   kind: "fdw",
   server: "example_server",
@@ -68,6 +68,29 @@ export const EXAMPLE_PLANS = {
       reassign: true,
     }),
   ],
+  "wizard-shared-owner-everything.sql": [
+    wizardRole({
+      who: "existing",
+      name: "abc",
+      password: undefined,
+      level: "shared",
+      schemas: ["app"],
+      ownerGroup: "app_owner",
+      sharers: ["xyz"],
+      owners: ["abc"],
+      reassign: true,
+      move: "all",
+    }),
+  ],
+  "wizard-remove-login.sql": [
+    {
+      kind: "role",
+      who: "remove",
+      name: "leaver",
+      takeover: "app_owner",
+      databases: ["appdb", "otherdb"],
+    },
+  ],
   "writer.sql": [
     {
       kind: "profile",
@@ -101,6 +124,11 @@ export const EXAMPLE_PLANS = {
     },
   ],
 };
+// Undo scripts, built by generateUndo from the same wizard plans.
+export const EXAMPLE_UNDO_PLANS = {
+  "wizard-shared-owner-undo.sql": EXAMPLE_PLANS["wizard-shared-owner.sql"],
+  "wizard-remove-login-undo.sql": EXAMPLE_PLANS["wizard-remove-login.sql"],
+};
 if (
   process.argv[1] &&
   import.meta.url === pathToFileURL(process.argv[1]).href
@@ -109,5 +137,10 @@ if (
     writeFileSync(
       new URL(file, import.meta.url),
       generate({ platform: "postgres", version: 17 }, operations).sql,
+    );
+  for (const [file, operations] of Object.entries(EXAMPLE_UNDO_PLANS))
+    writeFileSync(
+      new URL(file, import.meta.url),
+      generateUndo({ platform: "postgres", version: 17 }, operations).sql,
     );
 }

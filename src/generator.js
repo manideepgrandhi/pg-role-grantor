@@ -8,6 +8,13 @@ import {
 } from "./sql-input.js";
 export { identifier, names, qualified, argumentType } from "./sql-input.js";
 import { fdwSetup } from "./fdw.js";
+import {
+  ownershipMove,
+  moveChosen,
+  lockTimeout,
+  withObjects,
+} from "./ownership.js";
+import { offboardScript, offboardUndoNote } from "./offboard.js";
 import { expandRole, roleKinds } from "./wizard-plan.js";
 import { catalog, predefined, PLATFORMS, GENERAL_WARNINGS } from "./catalog.js";
 const fail = (message) => {
@@ -412,10 +419,7 @@ function requireRoles(op) {
     .join("\n\n");
 }
 function reassignOwned(op, warnings) {
-  warnings.push(
-    "REASSIGN OWNED runs per database and moves every object the old owner owns in the connected database (all schemas, not only the chosen ones), and any database or tablespace it owns. Privileges granted to the old owner are not moved. Connect to the right database first.",
-  );
-  return `REASSIGN OWNED BY ${names(op.owners).map(identifier).join(", ")} TO ${identifier(op.to)};`;
+  return ownershipMove(op, warnings);
 }
 function schemaOwner(op, warnings) {
   warnings.push(
@@ -423,9 +427,21 @@ function schemaOwner(op, warnings) {
   );
   return `ALTER SCHEMA ${identifier(op.schema)} OWNER TO ${identifier(op.owner)};`;
 }
+function renderPart(ctx, op, warnings) {
+  if (op.kind === "profile") return profile(ctx, op, warnings);
+  if (op.kind === "object") return objectGrant(ctx, op, warnings);
+  if (op.kind === "default") return defaultGrant(ctx, op, warnings);
+  if (op.kind === "membership") return memberGrant(ctx, op, warnings);
+  if (op.kind === "require") return requireRoles(op);
+  if (op.kind === "schemaOwner") return schemaOwner(op, warnings);
+  if (op.kind === "reassign") return reassignOwned(op, warnings);
+  return createRole(op, warnings);
+}
 // Run phases: 0 = create or check roles, 1 = access, 2 = membership.
 // A stable sort keeps the plan order inside each phase.
 const PHASE = { group: 0, require: 0, membership: 2, reassign: 3 };
+const scriptHeader = (ctx, what = "") =>
+  `-- PG role grantor${what} | ${ctx.platform === "aurora" ? "Aurora PostgreSQL" : "PostgreSQL"} ${ctx.version}\n-- Generated locally. Review permissions, target database, and execution output.\n-- This app makes no connection, executes nothing, and stores no credentials.\n`;
 export function generate(context, operations) {
   const ctx = { platform: context.platform, version: Number(context.version) };
   oneOf(ctx.platform, PLATFORMS, "platform");
@@ -436,18 +452,29 @@ export function generate(context, operations) {
     warnings.push(
       "Aurora is managed PostgreSQL, not true superuser access. Catalog syntax follows the selected upstream major; confirm engine-release availability. AWS-managed roles, IAM, parameter groups, and host administration are not configured here.",
     );
+  const removing = operations.filter(
+    (op) => op?.kind === "role" && op.who === "remove",
+  );
+  if (removing.length) {
+    if (operations.length > 1)
+      fail(
+        "Remove a login is its own script. Remove the other roles from this script first.",
+      );
+    const off = offboardScript(removing[0]);
+    return {
+      sql:
+        scriptHeader(ctx) +
+        [...new Set([...warnings, ...off.warnings])]
+          .map((w) => "-- " + w)
+          .join("\n") +
+        "\n\n" +
+        off.sql,
+      warnings: [...new Set([...warnings, ...off.warnings])],
+    };
+  }
   const guards = [];
   const fdwServers = new Set();
-  const one = (op) => {
-    if (op.kind === "profile") return profile(ctx, op, warnings);
-    if (op.kind === "object") return objectGrant(ctx, op, warnings);
-    if (op.kind === "default") return defaultGrant(ctx, op, warnings);
-    if (op.kind === "membership") return memberGrant(ctx, op, warnings);
-    if (op.kind === "require") return requireRoles(op);
-    if (op.kind === "schemaOwner") return schemaOwner(op, warnings);
-    if (op.kind === "reassign") return reassignOwned(op, warnings);
-    return createRole(op, warnings);
-  };
+  const one = (op) => renderPart(ctx, op, warnings);
   const chunks = [];
   operations.forEach((op, index) => {
     oneOf(
@@ -522,7 +549,7 @@ export function generate(context, operations) {
       "Run order: roles are created or checked first, then access is granted, then group memberships, whatever order the steps were added in.",
     );
   const uniqueWarnings = [...new Set(warnings)];
-  const header = `-- PG role grantor | ${ctx.platform === "aurora" ? "Aurora PostgreSQL" : "PostgreSQL"} ${ctx.version}\n-- Generated locally. Review permissions, target database, and execution output.\n-- This app makes no connection, executes nothing, and stores no credentials.\n`;
+  const header = scriptHeader(ctx);
   return {
     sql:
       header +
@@ -533,6 +560,98 @@ export function generate(context, operations) {
           [...guards, ...chunks.map((c) => c.sql)].join("\n\n") +
           "\n\nCOMMIT;\n"
         : "-- Add an operation to build your script.\n"),
+    warnings: uniqueWarnings,
+  };
+}
+
+// Undo script: reverses each wizard step, last step first. It cannot know what
+// existed before the script ran, so the header says what it assumes.
+export function generateUndo(context, operations) {
+  generate(context, operations);
+  const ctx = { platform: context.platform, version: Number(context.version) };
+  const header = scriptHeader(ctx, " | UNDO");
+  if (operations.some((op) => op.kind !== "role"))
+    fail("Undo covers scripts built in the wizard.");
+  if (operations.some((op) => op.who === "remove"))
+    return {
+      sql: header + "\n" + offboardUndoNote(operations[0]),
+      warnings: [],
+    };
+  const warnings = [
+    "Undo reverses the steps of the script above, last step first. It cannot know what existed before that script ran: a grant, membership or role that was already there is revoked or dropped too.",
+    "Roles are dropped only if they own nothing and hold no privileges; otherwise a NOTICE says so and the role stays.",
+  ];
+  const q = identifier;
+  const dropRole = (name) =>
+    `DO $undo$\nBEGIN\n  DROP ROLE ${q(name)};\nEXCEPTION\n  WHEN undefined_object THEN NULL;\n  WHEN dependent_objects_still_exist THEN\n    RAISE NOTICE 'Role % still owns objects or holds privileges, so it was not dropped.', ${literal(name)};\nEND;\n$undo$;`;
+  const back = [],
+    revokes = [],
+    drops = [];
+  for (const op of operations)
+    for (const { phase, ...part } of expandRole(ctx, op)) {
+      if (part.kind === "reassign") {
+        const [first, ...rest] = part.owners;
+        if (rest.length)
+          warnings.push(
+            `Several current owners were listed. Everything goes back to ${first}; the original split between ${part.owners.join(", ")} cannot be restored.`,
+          );
+        warnings.push(
+          part.move === "all"
+            ? `REASSIGN OWNED BY ${part.to} moves everything that role owns in the connected database back to ${first}, including objects it owned before the script.`
+            : `Every object ${part.to} owns in ${part.schemas.join(", ")} goes back to ${first}, including objects created for the group since the script ran.`,
+        );
+        back.push(
+          lockTimeout() +
+            "\n" +
+            (part.move === "all"
+              ? `REASSIGN OWNED BY ${q(part.to)} TO ${q(first)};`
+              : withObjects(
+                  [part.to],
+                  moveChosen(
+                    [part.to],
+                    part.schemas,
+                    first,
+                    "Moved back",
+                    true,
+                  ),
+                )),
+        );
+      } else if (part.kind === "membership")
+        revokes.unshift(
+          renderPart(
+            ctx,
+            {
+              kind: "membership",
+              action: "revoke",
+              roles: part.roles,
+              members: part.members,
+            },
+            warnings,
+          ),
+        );
+      else if (part.kind === "object" || part.kind === "default")
+        revokes.unshift(
+          renderPart(ctx, { ...part, action: "revoke" }, warnings),
+        );
+      else if (part.kind === "schemaOwner") {
+        warnings.push(
+          `ALTER SCHEMA ${part.schema} OWNER TO ${part.owner} cannot be undone automatically: the previous owner is not known.`,
+        );
+        revokes.unshift(
+          `-- ALTER SCHEMA ${q(part.schema)} OWNER TO <previous owner>;  (previous owner unknown)`,
+        );
+      } else if (part.kind === "group") drops.unshift(dropRole(part.group));
+    }
+  const chunks = [...back, ...revokes, ...drops];
+  const uniqueWarnings = [...new Set(warnings)];
+  return {
+    sql:
+      header +
+      uniqueWarnings.map((w) => "-- " + w).join("\n") +
+      "\n\n" +
+      (chunks.length
+        ? "BEGIN;\n\n" + chunks.join("\n\n") + "\n\nCOMMIT;\n"
+        : "-- Nothing to undo.\n"),
     warnings: uniqueWarnings,
   };
 }

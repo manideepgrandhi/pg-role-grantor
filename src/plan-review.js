@@ -141,7 +141,11 @@ export function describeOperation(ctx, op) {
   if (op.kind === "require")
     return `Check that role ${list(op.roles)} already exists; stop the script if it does not`;
   if (op.kind === "reassign")
-    return `REASSIGN OWNED BY ${list(op.owners)} TO ${names([op.to])[0]} in the connected database ${op.database ? names([op.database])[0] : ""} (all schemas; also databases and tablespaces they own; privileges are not moved)`;
+    return op.move === "all"
+      ? `REASSIGN OWNED BY ${list(op.owners)} TO ${names([op.to])[0]} in the connected database ${op.database ? names([op.database])[0] : ""} (all schemas; also databases and tablespaces they own; privileges are not moved)`
+      : `Move objects owned by ${list(op.owners)} to ${names([op.to])[0]} in schema ${list(op.schemas)} of ${op.database ? names([op.database])[0] : "the connected database"} (tables, views, sequences, functions, types and the schema; extension members skipped; privileges are not moved)`;
+  if (op.kind === "offboard")
+    return `Remove login ${names([op.login])[0]}: sessions check, revoke, REASSIGN OWNED to ${names([op.takeover])[0]}, DROP OWNED in ${list(op.databases)}, then DROP ROLE`;
   if (op.kind === "schemaOwner")
     return `ALTER SCHEMA ${names([op.schema])[0]} OWNER TO ${names([op.owner])[0]} (objects inside keep their owners)`;
   if (op.kind === "group")
