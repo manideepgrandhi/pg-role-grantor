@@ -37,20 +37,6 @@
       <p class="hint">PG role grantor builds PostgreSQL and Aurora PostgreSQL permission scripts in your browser. <a href="./">Open the site</a>.</p>
 
       <section class="card release">
-        <h2>Unreleased (v13) · safer ownership move, undo, remove a login</h2>
-        <ul>
-          <li><strong>Move choice</strong> in the Shared owner group step: <strong>Chosen schemas</strong> (the default) changes the owner object by object in the schemas you list and skips extension objects; <strong>Everything</strong> uses <code>REASSIGN OWNED</code>.</li>
-          <li><strong>Safer by itself</strong>: the script lists what the old owner owns by schema and type, sets a 5 second lock timeout, and warns about SECURITY DEFINER functions and row level security tables that change owner. There is nothing extra to set.</li>
-          <li><strong>Undo tab</strong> next to the script on the Review step, with its own Copy and Download. It reverses each step and drops a role only if it owns nothing.</li>
-          <li><strong>Remove a login</strong> on step 1: warns about active sessions, revokes its access, hands its objects to another role, clears what is left and drops the login, database by database (run with psql). On RDS and Aurora the admin must be a member of the login.</li>
-        </ul>
-        <pre><code>-- Remove login leaver; objects go to app_owner
-REASSIGN OWNED BY "leaver" TO "app_owner";
-DROP OWNED BY "leaver";
-DROP ROLE "leaver";</code></pre>
-      </section>
-
-      <section class="card release">
         <h2>Unreleased (v12) · shared owner group</h2>
         <ul>
           <li><strong>New level: Shared owner group</strong>. When several logins must ALTER and DROP the same objects, for example objects owned by <code>abc</code> that <code>xyz</code> has to manage, the wizard creates a NOLOGIN owner group, adds the logins to it and moves the existing objects to it.</li>
