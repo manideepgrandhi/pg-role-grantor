@@ -262,6 +262,67 @@ Things to know before you run it:
 - On RDS and Aurora the user running the script is not a superuser. It must be a member of the current owner (`abc`) first (`GRANT abc TO admin_user` with INHERIT and SET on PostgreSQL 16 and later). Membership of `app_owner` then comes through the logins the script adds to it.
 - Rerunning is safe: the group is created only if missing, the memberships repeat harmlessly, and the move finds nothing left to do.
 
+## Wizard: create a login with a password and add it to an existing role only
+
+Use this when the login should get its access only from a role that already exists, with no extra direct grants.
+
+| Step             | Choice                                                                   |
+| ---------------- | ------------------------------------------------------------------------ |
+| 1. Who           | **New login user**, name `jane_app`, keep or edit the generated password |
+| 2. What access   | **Groups only (no direct grants)** (no database or schemas to fill in)   |
+| 3. Add to groups | `app_rw`; untick **Create a listed group if it does not exist yet**      |
+| 4. Review        | **Copy SQL** or **Download .sql**                                        |
+
+The script creates `jane_app` with its password, stops if `app_rw` does not exist, then runs `GRANT "app_rw" TO "jane_app"`. Nothing is granted on a database, schema or object. Sample output for PostgreSQL 17 ([full file](examples/wizard-login-groups-only.sql), header comments left out):
+
+```sql
+BEGIN;
+
+DO $grantor$
+BEGIN
+  IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = E'jane_app') THEN
+    CREATE ROLE "jane_app" LOGIN PASSWORD E'change_me_Example1' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS INHERIT;
+  ELSIF EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = E'jane_app' AND (NOT rolcanlogin OR rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls OR NOT rolinherit)) THEN
+    RAISE EXCEPTION 'Existing login role has incompatible attributes';
+  END IF;
+END;
+$grantor$;
+
+DO $grantor$
+BEGIN
+  IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = E'app_rw') THEN
+    RAISE EXCEPTION 'Required role does not exist';
+  END IF;
+END;
+$grantor$;
+
+GRANT "app_rw" TO "jane_app" WITH ADMIN FALSE, INHERIT TRUE, SET FALSE;
+
+COMMIT;
+```
+
+On PostgreSQL 14 and 15 the last grant is `GRANT "app_rw" TO "jane_app";`. The **Undo** tab reverses it ([full file](examples/wizard-login-groups-only-undo.sql), header comments left out):
+
+```sql
+BEGIN;
+
+REVOKE "app_rw" FROM "jane_app" RESTRICT;
+
+DO $undo$
+BEGIN
+  DROP ROLE "jane_app";
+EXCEPTION
+  WHEN undefined_object THEN NULL;
+  WHEN dependent_objects_still_exist THEN
+    RAISE NOTICE 'Role % still owns objects or holds privileges, so it was not dropped.', E'jane_app';
+END;
+$undo$;
+
+COMMIT;
+```
+
+Undo drops `jane_app` only if it owns nothing and holds no other privileges. `app_rw` is kept, because the script did not create it.
+
 ## Wizard: undo a script
 
 In **Review**, the **Undo** tab shows a second script with its own **Copy undo SQL** and **Download .sql**. It reverses each step of the script, last step first: objects move back to the first listed owner, memberships and grants are revoked, default privileges are revoked, and a role the script may have created is dropped only if it owns nothing and holds no privileges (otherwise a NOTICE says it stayed). Undo for the shared owner example ([full file](examples/wizard-shared-owner-undo.sql), header comments left out):

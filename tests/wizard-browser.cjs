@@ -109,7 +109,7 @@ const path = require("node:path");
       await page.$$eval("[data-level]", (els) =>
         els.map((e) => e.dataset.level),
       ),
-      ["read", "write", "execute", "developer", "owner", "shared", "custom"],
+      ["read", "write", "execute", "developer", "owner", "shared", "groups", "custom"],
     );
     check((await text("[data-level=developer]")).includes("New"), true);
     await page.click("[data-level=developer]");
@@ -460,6 +460,125 @@ const path = require("node:path");
     check((await step()).includes("Who"), true);
     check(await page.$eval("#wiz-takeover", (e) => e.value), "app_owner");
 
+    // Groups only (no direct grants): new login jane_app joins existing app_rw.
+    await page.goto(url, { waitUntil: "networkidle0" });
+    await page.click("[data-who=login]");
+    await type("#wiz-name", "jane_app");
+    await type("#wiz-password", "Demo_Pass_123");
+    await next();
+    check((await step()).includes("What access"), true);
+    check(
+      await page.$$eval("[data-level]", (els) =>
+        els.map((e) => e.dataset.level),
+      ),
+      ["read", "write", "execute", "developer", "owner", "shared", "groups", "custom"],
+    );
+    check(
+      (await text("[data-level=groups]")).includes("Groups only (no direct grants)"),
+      true,
+    );
+    await page.click("[data-level=groups]");
+    check(await page.$("#wiz-database"), null);
+    check(await page.$("#wiz-schemas-in"), null);
+    check(await page.$("#wiz-defaults"), null);
+    check(await page.$("#wiz-default-options"), null);
+    check(
+      (await text("#wiz-groups-only-hint")).includes("Pick the groups to join in step 3"),
+      true,
+    );
+    await page.screenshot({
+      path: path.join(artifacts, "wizard-groups-only-step2.png"),
+      fullPage: true,
+    });
+    // Step 2 passes with no database and no schemas.
+    await next();
+    check((await step()).includes("Add to groups"), true);
+    check((await text("#wiz-panel h2")).includes("(optional)"), false);
+    // Step 3 needs at least one group.
+    await next();
+    check((await step()).includes("Add to groups"), true);
+    check(
+      (await text("#wiz-message")).includes(
+        "Add at least one group for Groups only access.",
+      ),
+      true,
+    );
+    await tag("groups", "app_rw");
+    await page.click("#wiz-create-groups");
+    check(await page.$eval("#wiz-create-groups", (e) => e.checked), false);
+    await next();
+    check((await step()).includes("Review"), true);
+    check(
+      await text("#wiz-roles"),
+      "jane_app (new login user): Groups only (no direct grants); joins app_rw",
+    );
+    out = await sql();
+    check(out.includes("LOGIN PASSWORD E'Demo_Pass_123'"), true);
+    check(out.includes("Required role does not exist"), true);
+    check(/GRANT "app_rw" TO "jane_app"/.test(out), true);
+    check(/ON DATABASE|ON SCHEMA|IN SCHEMA|DEFAULT PRIVILEGES/.test(out), false);
+    check(out.includes("undefined"), false);
+    await page.screenshot({
+      path: path.join(artifacts, "wizard-groups-only-review.png"),
+      fullPage: true,
+    });
+    await page.click("#wiz-tab-undo");
+    out = await sql();
+    check(out.includes('REVOKE "app_rw" FROM "jane_app"'), true);
+    check(out.includes('DROP ROLE "jane_app";'), true);
+    check(out.includes('DROP ROLE "app_rw";'), false);
+    await page.click("#wiz-tab-script");
+    await page.$eval("#wiz-verification", (e) => (e.open = true));
+    check((await text("#wiz-verify-code")).includes("app_rw"), true);
+    check((await text("#wiz-verify-code")).includes("Demo_Pass_123"), false);
+
+    // Add another role to this script: a New group (NOLOGIN) with Groups only.
+    await page.click("#wiz-add-role");
+    await page.click("[data-who=group]");
+    await type("#wiz-name", "report_team");
+    await next();
+    await page.click("[data-level=groups]");
+    await next();
+    check((await step()).includes("Add to groups"), true);
+    await tag("groups", "app_readers");
+    await next();
+    check((await step()).includes("Review"), true);
+    check(await page.$$eval("#wiz-roles li", (els) => els.length), 2);
+    out = await sql();
+    check(out.includes('CREATE ROLE "report_team" NOLOGIN'), true);
+    check(out.includes('CREATE ROLE "app_readers" NOLOGIN'), true);
+    check(out.includes('GRANT "app_readers" TO "report_team"'), true);
+
+    // Existing role + Groups only.
+    await page.click("#wiz-restart");
+    await page.click("[data-who=existing]");
+    await type("#wiz-name", "old_login");
+    await next();
+    await page.click("[data-level=groups]");
+    await next();
+    await tag("groups", "app_rw");
+    await page.click("#wiz-create-groups");
+    await next();
+    check(
+      await text("#wiz-roles"),
+      "old_login (existing role): Groups only (no direct grants); joins app_rw",
+    );
+    out = await sql();
+    check(out.includes("CREATE ROLE"), false);
+    check(out.split("Required role does not exist").length, 3);
+    check(out.includes('GRANT "app_rw" TO "old_login"'), true);
+
+    // Other levels still ask for step 3 groups only optionally.
+    await page.click("[data-go='2']");
+    await page.click("[data-level=read]");
+    check(await page.$("#wiz-database") !== null, true);
+    await type("#wiz-database", "appdb");
+    await tag("schemas", "sales");
+    await next();
+    check((await text("#wiz-panel h2")).includes("(optional)"), true);
+    await next();
+    check((await step()).includes("Review"), true);
+
     // Theme: switch persists in the shared mg-theme key and survives reload.
     check(await page.$eval("html", (e) => e.dataset.themePref), "auto");
     await page.click("[data-theme-choice=dark]");
@@ -521,7 +640,7 @@ const path = require("node:path");
     check(external, []);
     check(errors, []);
     console.log(
-      `PASS: ${checks} wizard browser checks on ${await browser.version()}. Steps and validation, login + Developer SQL in one run, groups and PG14/17 membership, clash message and recovery, existing role + Execute, the Shared owner group card (validation, Move choice, SQL, PG14 syntax, move off, clash), Script and Undo tabs, Remove a login, copy, theme switch with the shared mg-theme key, More with the full builder, mobile layout, no external requests.`,
+      `PASS: ${checks} wizard browser checks on ${await browser.version()}. Steps and validation, login + Developer SQL in one run, groups and PG14/17 membership, clash message and recovery, existing role + Execute, the Shared owner group card (validation, Move choice, SQL, PG14 syntax, move off, clash), Script and Undo tabs, Remove a login, the Groups only card (step 2 and step 3 validation, new login + existing group, add another role, existing role, other levels unchanged), copy, theme switch with the shared mg-theme key, More with the full builder, mobile layout, no external requests.`,
     );
   } finally {
     await browser.close();

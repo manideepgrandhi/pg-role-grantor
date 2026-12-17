@@ -40,6 +40,11 @@ export const LEVELS = {
     tag: "New",
     help: "Several logins own and manage the same objects: they share a NOLOGIN owner group, and existing objects can be moved to it so each login can ALTER or DROP them.",
   },
+  groups: {
+    title: "Groups only (no direct grants)",
+    tag: "New",
+    help: "Create or check the role and add it to existing groups in step 3, with no extra direct grants.",
+  },
   custom: {
     title: "Custom",
     help: "Tick the exact privileges per object type.",
@@ -234,6 +239,44 @@ function expandShared(ctx, op, name) {
     add(3, { kind: "reassign", owners, to: group, database, schemas, move });
   return parts;
 }
+// Groups only: phase 0 creates or checks the step 1 role (with its password
+// for a new login) and checks or creates the listed groups, phase 2 adds the
+// memberships. No database, schema, object or default-privilege grants.
+function expandGroupsOnly(ctx, op, name) {
+  const groups = names(op.groups, true);
+  if (!groups.length)
+    fail("Groups only needs at least one group to join in step 3.");
+  if (groups.includes(name)) fail(`${name} cannot join itself as a group.`);
+  for (const g of groups)
+    if (RESERVED.test(g) || g === "PUBLIC")
+      fail(
+        "Groups here are your own NOLOGIN groups. Grant predefined or AWS roles with Membership under More.",
+      );
+  const parts = [];
+  const add = (phase, part) => parts.push({ ...part, phase });
+  add(
+    0,
+    op.who === "existing"
+      ? { kind: "require", roles: [name] }
+      : op.who === "login"
+        ? { kind: "group", group: name, login: true, password: op.password }
+        : { kind: "group", group: name },
+  );
+  for (const g of groups)
+    add(
+      0,
+      op.createGroups === false
+        ? { kind: "require", roles: [g] }
+        : { kind: "group", group: g },
+    );
+  add(2, {
+    kind: "membership",
+    roles: groups,
+    members: [name],
+    ...(ctx.version >= 16 ? { admin: false, inherit: true, set: false } : {}),
+  });
+  return parts;
+}
 export function expandRole(ctx, op) {
   if (!Object.hasOwn(WHO, op.who)) fail("Invalid role type.");
   if (op.who === "remove") {
@@ -247,6 +290,7 @@ export function expandRole(ctx, op) {
   if (op.who !== "login" && op.password !== undefined)
     fail("A password is accepted only for a new login user.");
   if (op.level === "shared") return expandShared(ctx, op, name);
+  if (op.level === "groups") return expandGroupsOnly(ctx, op, name);
   const database = names([op.database])[0];
   const schemas = names(op.schemas);
   const groups = names(op.groups, true);
@@ -348,5 +392,7 @@ export function roleTitle(op) {
     return `${name} (remove a login): objects go to ${String(op.takeover ?? "").trim()}; databases ${names(op.databases, true).join(", ")}; DROP ROLE at the end`;
   if (op.level === "shared")
     return `${name} (${WHO[op.who]?.toLowerCase()}): Shared owner group ${String(op.ownerGroup ?? "").trim()} with ${[...new Set([name, ...names(op.sharers, true)])].join(", ")} on ${names(op.schemas, true).join(", ")} in ${String(op.database ?? "").trim()}${op.reassign !== false ? (op.move === "all" ? `; REASSIGN OWNED BY ${names(op.owners, true).join(", ")} (everything in the database)` : `; move objects owned by ${names(op.owners, true).join(", ")} (chosen schemas)`) : "; no ownership move"}${op.defaults ? ", with default privileges" : ""}`;
+  if (op.level === "groups")
+    return `${name} (${WHO[op.who]?.toLowerCase() ?? "role"}): Groups only (no direct grants)${groups.length ? `; joins ${groups.join(", ")}` : "; no groups chosen yet"}`;
   return `${name} (${WHO[op.who]?.toLowerCase() ?? "role"}): ${LEVELS[op.level]?.title ?? op.level} on ${names(op.schemas, true).join(", ")} in ${String(op.database ?? "").trim()}${op.defaults ? ", with default privileges" : ""}${groups.length ? `; joins ${groups.join(", ")}` : ""}`;
 }

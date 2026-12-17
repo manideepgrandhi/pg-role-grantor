@@ -82,6 +82,17 @@ export const EXAMPLE_PLANS = {
       move: "all",
     }),
   ],
+  "wizard-login-groups-only.sql": [
+    wizardRole({
+      name: "jane_app",
+      level: "groups",
+      database: "",
+      schemas: [],
+      defaults: true,
+      groups: ["app_rw"],
+      createGroups: false,
+    }),
+  ],
   "wizard-remove-login.sql": [
     {
       kind: "role",
@@ -128,6 +139,8 @@ export const EXAMPLE_PLANS = {
 export const EXAMPLE_UNDO_PLANS = {
   "wizard-shared-owner-undo.sql": EXAMPLE_PLANS["wizard-shared-owner.sql"],
   "wizard-remove-login-undo.sql": EXAMPLE_PLANS["wizard-remove-login.sql"],
+  "wizard-login-groups-only-undo.sql":
+    EXAMPLE_PLANS["wizard-login-groups-only.sql"],
 };
 if (
   process.argv[1] &&

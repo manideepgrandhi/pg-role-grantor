@@ -142,7 +142,8 @@ function problems(c, step) {
     if (c.who === "login" && /[\x00-\x1f\x7f]/.test(c.password))
       out.push("Passwords cannot contain control characters.");
   }
-  if (step === 2) {
+  // Groups only grants nothing directly, so step 2 needs no database or schemas.
+  if (step === 2 && c.level !== "groups") {
     const p = nameProblem(c.database, "a database name");
     if (p) out.push(p);
     if (c.level === "shared") {
@@ -170,9 +171,12 @@ function problems(c, step) {
     )
       out.push("Tick at least one privilege.");
   }
-  if (step === 3)
+  if (step === 3) {
+    if (c.level === "groups" && !c.groups.length)
+      out.push("Add at least one group for Groups only access.");
     for (const g of c.groups)
       if (g === c.name.trim()) out.push(`${g} cannot join itself.`);
+  }
   return out;
 }
 // Plan-level clash: one name used as a LOGIN role and as a NOLOGIN group.
@@ -272,6 +276,14 @@ ${
 }</div>
 ${c.reassign ? tagField("owners", "Current owner(s) whose objects move", c.owners, c.name.trim() && !c.owners.includes(c.name.trim()) ? [c.name.trim()] : [], "Roles that own the objects today, for example abc. They must already exist, or be the step 1 role.", "abc") : ""}</div>`;
   }
+  if (c.level === "groups")
+    return `<h2>What access?</h2><p class="description">Pick a preset. Groups only gives no direct grants; the role gets its access from the groups in step 3.</p>
+<div class="pick-cards" role="group" aria-label="Access level">${cards(
+    "level",
+    Object.entries(LEVELS).map(([k, v]) => [k, v.title, v.help, v.tag]),
+    c.level,
+  )}</div>
+<p class="hint" id="wiz-groups-only-hint">No database or schemas needed: no direct grants are made. Pick the groups to join in step 3.</p>`;
   const defaultsLabel =
     c.level === "shared"
       ? "Default privileges: give the group full access to objects the logins create later without SET ROLE"
@@ -300,7 +312,12 @@ function stepGroups(c) {
     .filter((r) => r.who === "group" && r !== c)
     .map((r) => r.name.trim())
     .filter(Boolean);
-  return `<h2>Add to groups <span class="hint">(optional)</span></h2><p class="description">Make <strong>${esc(c.name.trim() || "the role")}</strong> a member of one or more of your NOLOGIN groups, for example an existing read-write group. Skip this step if step 2 is enough. Predefined pg_* roles and revokes are under More → Membership.</p>
+  const only = c.level === "groups";
+  return `<h2>Add to groups${only ? "" : ` <span class="hint">(optional)</span>`}</h2><p class="description">${
+    only
+      ? `Make <strong>${esc(c.name.trim() || "the role")}</strong> a member of one or more of your existing groups, for example an existing read-write group. Its access comes only from these groups. Untick the box below so the script stops if a group does not exist.`
+      : `Make <strong>${esc(c.name.trim() || "the role")}</strong> a member of one or more of your NOLOGIN groups, for example an existing read-write group. Skip this step if step 2 is enough. Predefined pg_* roles and revokes are under More → Membership.`
+  }</p>
 ${tagField(
   "groups",
   "Groups to join",

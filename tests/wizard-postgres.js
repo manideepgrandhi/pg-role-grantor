@@ -3,7 +3,7 @@
 // the real privileges. Works on PostgreSQL 14-17 (the server's major is used).
 import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
-import { generate, identifier as q } from "../src/generator.js";
+import { generate, generateUndo, identifier as q } from "../src/generator.js";
 import { generateVerification } from "../src/verification.js";
 const host = process.env.PGHOST || "/tmp",
   port = process.env.PGPORT || "5544",
@@ -17,8 +17,11 @@ const tag = `pgw_${process.pid}`,
   login = `${tag}_app_user`,
   group = `${tag}_app_rw`,
   readers = `${tag}_app_readers`,
+  jane = `${tag}_jane_app`,
+  team = `${tag}_report_team`,
+  oldlogin = `${tag}_old_login`,
   owner = `${tag}_app_owner`;
-const roles = [login, group, readers, owner];
+const roles = [login, group, readers, owner, jane, team, oldlogin];
 let checks = 0,
   created = false;
 function psql(sql, database = db) {
@@ -310,6 +313,104 @@ try {
       ],
     ],
   );
+  // Groups only (no direct grants).
+  const groupsOnly = (extra) => ({
+    kind: "role",
+    who: "login",
+    name: jane,
+    password: "Groups_pw_1",
+    level: "groups",
+    database: "",
+    schemas: [],
+    defaults: true,
+    groups: [group],
+    createGroups: false,
+    ...extra,
+  });
+  const rwGroup = `CREATE ROLE ${q(group)} NOLOGIN; GRANT CONNECT ON DATABASE ${q(db)} TO ${q(group)}; GRANT USAGE ON SCHEMA sales TO ${q(group)}; GRANT SELECT, INSERT ON sales.orders TO ${q(group)};`;
+  const noDirectGrants = (who) => [
+    `SELECT count(*) FROM pg_database d, aclexplode(d.datacl) a JOIN pg_roles r ON r.oid = a.grantee WHERE d.datname = '${db}' AND r.rolname = '${who}'`,
+    `SELECT count(*) FROM pg_namespace n, aclexplode(n.nspacl) a JOIN pg_roles r ON r.oid = a.grantee WHERE r.rolname = '${who}'`,
+    `SELECT count(*) FROM pg_class c, aclexplode(c.relacl) a JOIN pg_roles r ON r.oid = a.grantee WHERE r.rolname = '${who}'`,
+  ];
+  scenario(
+    "groups only: new login + password joins an existing group",
+    [groupsOnly()],
+    [
+      ["LOGIN", `SELECT rolcanlogin FROM pg_roles WHERE rolname = '${jane}'`, "t"],
+      ["member", `SELECT pg_has_role('${jane}', '${group}', 'MEMBER')`, "t"],
+      [
+        "reads through the group",
+        `SET ROLE ${q(jane)}; SELECT count(*) FROM sales.orders`,
+        "1",
+      ],
+      ["no direct database grants", noDirectGrants(jane)[0], "0"],
+      ["no direct schema grants", noDirectGrants(jane)[1], "0"],
+      ["no direct table grants", noDirectGrants(jane)[2], "0"],
+      [
+        "password works",
+        `SELECT rolpassword IS NOT NULL FROM pg_authid WHERE rolname = '${jane}'`,
+        "t",
+      ],
+    ],
+    rwGroup,
+  );
+  // Undo removes the membership and the login, and keeps the existing group.
+  {
+    const undo = psql(generateUndo(ctx, [groupsOnly()]).sql);
+    assert.equal(undo.status, 0, `groups only undo: ${undo.stderr}`);
+    checks++;
+    check(
+      run(`SELECT count(*) FROM pg_roles WHERE rolname = '${jane}'`),
+      "0",
+      "groups only undo: login dropped",
+    );
+    check(
+      run(`SELECT count(*) FROM pg_roles WHERE rolname = '${group}'`),
+      "1",
+      "groups only undo: existing group kept",
+    );
+  }
+  // createGroups false: a missing group stops the script and nothing is created.
+  reset();
+  {
+    const r = psql(generate(ctx, [groupsOnly()]).sql);
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, /Required role does not exist/);
+    checks++;
+    check(
+      run(`SELECT count(*) FROM pg_roles WHERE rolname IN ('${jane}', '${group}')`),
+      "0",
+      "groups only: missing group rolls back the new login",
+    );
+  }
+  scenario(
+    "groups only: createGroups true creates the missing group",
+    [groupsOnly({ createGroups: true })],
+    [
+      ["member", `SELECT pg_has_role('${jane}', '${group}', 'MEMBER')`, "t"],
+      ["no direct table grants", noDirectGrants(jane)[2], "0"],
+    ],
+  );
+  scenario(
+    "groups only: new group (NOLOGIN)",
+    [groupsOnly({ who: "group", name: team, password: undefined })],
+    [
+      ["NOLOGIN", `SELECT rolcanlogin FROM pg_roles WHERE rolname = '${team}'`, "f"],
+      ["member", `SELECT pg_has_role('${team}', '${group}', 'MEMBER')`, "t"],
+      ["no direct table grants", noDirectGrants(team)[2], "0"],
+    ],
+    rwGroup,
+  );
+  scenario(
+    "groups only: existing role",
+    [groupsOnly({ who: "existing", name: oldlogin, password: undefined })],
+    [
+      ["member", `SELECT pg_has_role('${oldlogin}', '${group}', 'MEMBER')`, "t"],
+      ["no direct table grants", noDirectGrants(oldlogin)[2], "0"],
+    ],
+    rwGroup + ` CREATE ROLE ${q(oldlogin)} LOGIN;`,
+  );
   // Investigation case 7: access setup with a member created later in the plan.
   scenario(
     "case 7: member created later in the plan",
@@ -357,7 +458,7 @@ try {
     checks++;
   }
   console.log(
-    `PASS: ${checks} wizard PostgreSQL ${major} checks (fresh run and rerun of every main path, real privileges, run order, clash refusal).`,
+    `PASS: ${checks} wizard PostgreSQL ${major} checks (fresh run and rerun of every main path, real privileges, run order, clash refusal, Groups only with undo and a missing group).`,
   );
 } finally {
   if (created) {
