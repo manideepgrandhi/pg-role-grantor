@@ -205,6 +205,7 @@ test("wizard presets: read, write, execute, owner and custom generate the docume
     "developer",
     "owner",
     "shared",
+    "groups",
     "custom",
   ]);
   assert.deepEqual(levelGrants("developer").database, ["CONNECT", "TEMPORARY"]);
@@ -465,4 +466,135 @@ test("remove a login: per database sections, DROP OWNED, DROP ROLE last", () => 
     generateVerification(ctx, [offboard()]).sql,
     /role_still_exists/,
   );
+});
+
+// Groups only (no direct grants): create or check the role, then join groups.
+const groupsOnly = (extra) => ({
+  kind: "role",
+  who: "login",
+  name: "jane_app",
+  password: "Example_Pw_123",
+  level: "groups",
+  database: "",
+  schemas: [],
+  defaults: true,
+  groups: ["app_rw"],
+  createGroups: false,
+  ...extra,
+});
+const engines = [
+  { platform: "postgres", version: 14 },
+  { platform: "postgres", version: 15 },
+  { platform: "postgres", version: 16 },
+  { platform: "postgres", version: 17 },
+  { platform: "aurora", version: 14 },
+  { platform: "aurora", version: 16 },
+  { platform: "aurora", version: 17 },
+];
+const noDirect = (text) => {
+  assert.doesNotMatch(text, /ON DATABASE|ON SCHEMA|IN SCHEMA|DEFAULT PRIVILEGES/);
+  assert.doesNotMatch(text.replaceAll("undefined_object", ""), /undefined/);
+  assert.ok(!text.includes('""'), "no empty quoted names");
+  assert.doesNotMatch(text.replaceAll("THEN NULL;", ""), /\bNULL\b/);
+};
+test("groups only: level is listed with plain help text", () => {
+  assert.equal(LEVELS.groups.title, "Groups only (no direct grants)");
+  assert.match(LEVELS.groups.help, /no extra direct grants/);
+});
+test("groups only: new login with password joins an existing role, no direct grants (PG 14-17, Aurora)", () => {
+  for (const c of engines) {
+    const ops = [groupsOnly()];
+    const out = sql(ops, c);
+    assert.match(out, /CREATE ROLE "jane_app" LOGIN PASSWORD E'Example_Pw_123'/);
+    assert.match(out, /Required role does not exist/);
+    assert.doesNotMatch(out, /CREATE ROLE "app_rw"/);
+    assert.match(
+      out,
+      c.version >= 16
+        ? /GRANT "app_rw" TO "jane_app" WITH ADMIN FALSE, INHERIT TRUE, SET FALSE;/
+        : /GRANT "app_rw" TO "jane_app";/,
+    );
+    before(out, 'CREATE ROLE "jane_app"', "Required role does not exist");
+    before(out, "Required role does not exist", 'GRANT "app_rw" TO "jane_app"');
+    noDirect(out);
+    const parts = expandRole(c, ops[0]);
+    assert.deepEqual(
+      parts.map((p) => [p.phase, p.kind]),
+      [
+        [0, "group"],
+        [0, "require"],
+        [2, "membership"],
+      ],
+    );
+    const back = generateUndo(c, ops).sql;
+    assert.match(back, /REVOKE "app_rw" FROM "jane_app"/);
+    assert.match(back, /DROP ROLE "jane_app";/);
+    assert.doesNotMatch(back, /DROP ROLE "app_rw";/);
+    before(back, 'REVOKE "app_rw" FROM "jane_app"', 'DROP ROLE "jane_app";');
+    noDirect(back);
+    const v = generateVerification(c, ops).sql;
+    assert.match(v, /jane_app/);
+    assert.match(v, /app_rw/);
+    assert.doesNotMatch(v, /undefined|Example_Pw_123/);
+    assert.doesNotMatch(v, /ON DATABASE|IN SCHEMA/);
+  }
+});
+test("groups only: createGroups true creates a missing group, and Undo drops it", () => {
+  const ops = [groupsOnly({ createGroups: true, groups: ["app_rw", "app_readers"] })];
+  const out = sql(ops);
+  assert.match(out, /CREATE ROLE "app_rw" NOLOGIN NOSUPERUSER/);
+  assert.match(out, /CREATE ROLE "app_readers" NOLOGIN NOSUPERUSER/);
+  assert.match(out, /GRANT "app_rw", "app_readers" TO "jane_app"/);
+  noDirect(out);
+  const back = generateUndo(ctx, ops).sql;
+  assert.match(back, /DROP ROLE "app_rw";/);
+  assert.match(back, /DROP ROLE "app_readers";/);
+});
+test("groups only: new group (NOLOGIN) and existing role in step 1", () => {
+  const g = sql([
+    groupsOnly({ who: "group", name: "report_team", password: undefined }),
+  ]);
+  assert.match(g, /CREATE ROLE "report_team" NOLOGIN NOSUPERUSER/);
+  assert.doesNotMatch(g, /LOGIN PASSWORD/);
+  assert.match(g, /GRANT "app_rw" TO "report_team"/);
+  noDirect(g);
+  const e = sql([groupsOnly({ who: "existing", password: undefined })]);
+  assert.doesNotMatch(e, /CREATE ROLE/);
+  assert.equal(e.split("Required role does not exist").length, 3);
+  assert.match(e, /GRANT "app_rw" TO "jane_app"/);
+  noDirect(e);
+  const back = generateUndo(ctx, [
+    groupsOnly({ who: "existing", password: undefined }),
+  ]).sql;
+  assert.match(back, /REVOKE "app_rw" FROM "jane_app"/);
+  assert.doesNotMatch(back, /DROP ROLE/);
+});
+test("groups only: input checks and review title", () => {
+  assert.throws(() => sql([groupsOnly({ groups: [] })]), /at least one group/);
+  assert.throws(
+    () => sql([groupsOnly({ groups: ["jane_app"] })]),
+    /cannot join itself/,
+  );
+  assert.throws(
+    () => sql([groupsOnly({ groups: ["pg_read_all_data"] })]),
+    /your own NOLOGIN groups/,
+  );
+  assert.throws(
+    () => sql([groupsOnly({ who: "existing", password: "x" })]),
+    /password/,
+  );
+  assert.match(
+    JSON.stringify(summarize(ctx, [groupsOnly()])),
+    /jane_app \(new login user\): Groups only \(no direct grants\); joins app_rw/,
+  );
+  assert.doesNotMatch(JSON.stringify(summarize(ctx, [groupsOnly()])), /on  in|schemas/);
+});
+test("groups only: mixed with another role in the same script keeps run order", () => {
+  const ops = [
+    groupsOnly(),
+    role({ who: "group", name: "app_rw", password: undefined, level: "write", groups: [] }),
+  ];
+  const out = sql(ops);
+  before(out, 'CREATE ROLE "jane_app"', 'GRANT SELECT, INSERT');
+  before(out, 'GRANT SELECT, INSERT', 'GRANT "app_rw" TO "jane_app"');
 });
