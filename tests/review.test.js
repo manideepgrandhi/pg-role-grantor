@@ -262,7 +262,7 @@ test("missing types use guarded OID lookup and custom strings remain inert liter
   assert.match(sql, /to_regtype\(E'"missing_schema"\."missing_type"'\)/);
   assert.match(sql, /recipient_oid IS NULL/);
 });
-test("empty ACLs are guarded before aclexplode, and inspection never emits PASS verdicts", () => {
+test("empty ACLs are guarded before aclexplode, and inspection emits verdicts", () => {
   const sql = generateVerification(ctx, [
     base,
     {
@@ -276,7 +276,9 @@ test("empty ACLs are guarded before aclexplode, and inspection never emits PASS 
   ]).sql;
   assert.ok(sql.includes("aclexplode(CASE WHEN pg_catalog.array_length"));
   assert.ok(sql.includes("acldefault('T',creator.oid)"));
-  assert.ok(!sql.includes("'PASS'"));
+  assert.ok(sql.includes("AS verdict"));
+  assert.ok(sql.includes("'PASS'"));
+  assert.ok(sql.includes("'FAIL'"));
   readOnly(sql);
 });
 test("invalid source plans fail closed in summaries and verification", () => {

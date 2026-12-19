@@ -37,6 +37,15 @@
       <p class="hint">PG role grantor builds PostgreSQL and Aurora PostgreSQL permission scripts in your browser. <a href="./">Open the site</a>.</p>
 
       <section class="card release">
+        <h2>v15 (2026-12-19) · preflight, verdicts, plan files</h2>
+        <ul>
+          <li><strong>Preflight SQL</strong>: a read-only script to run before setup. Every row is PASS, WARN or FAIL: connected database and version, whether you can create roles, roles and schemas the plan depends on, and what PUBLIC can already do.</li>
+          <li><strong>Verification verdicts</strong>: every verification row now says PASS or FAIL, with WARN when the direct ACL matches but effective access differs through a group, PUBLIC or ownership.</li>
+          <li><strong>Plan file &amp; templates</strong>: download the plan as JSON for review, import it later, or save it as a named template in this browser. Passwords are never exported or stored; a fresh one is generated on import.</li>
+        </ul>
+      </section>
+
+      <section class="card release">
         <h2>v14 (2026-12-19) · groups only, offline fix</h2>
         <ul>
           <li><strong>New level: Groups only (no direct grants)</strong>. Create or check a role and add it to one or more existing groups. Nothing is granted directly on any database, schema, or object, so the role's access comes only from its groups.</li>
