@@ -11,6 +11,16 @@ import { catalog, predefined } from "./catalog.js";
 import { generate, SINGLE_TYPES } from "./generator.js";
 import { summarize } from "./plan-review.js";
 import { generateVerification } from "./verification.js";
+import { generatePreflight } from "./preflight.js";
+import {
+  serializePlan,
+  parsePlan,
+  listTemplates,
+  saveTemplate,
+  loadTemplate,
+  deleteTemplate,
+  planFileName,
+} from "./plan-file.js";
 import { names } from "./sql-input.js";
 import { generatePassword, PASSWORD_LENGTH } from "./password.js";
 import { highlight } from "./highlight.js";
@@ -44,7 +54,8 @@ let operation = "profile",
   profile = "writer",
   plan = [],
   latest = "",
-  verification = "";
+  verification = "",
+  preflight = "";
 // Detached controls keep pane-local values and listeners without duplicate IDs.
 const formDrafts = new Map(),
   grantDrafts = new Map();
@@ -570,14 +581,17 @@ function refresh() {
   $("plan-error").hidden = true;
   latest = "";
   verification = "";
+  preflight = "";
   let result, review;
   try {
     result = generate(context(), plan);
     review = summarize(context(), plan);
     latest = result.sql;
     verification = generateVerification(context(), plan).sql;
+    preflight = generatePreflight(context(), plan).sql;
     $("sql-code").innerHTML = highlight(latest);
     $("verify-code").innerHTML = highlight(verification);
+    $("preflight-code").innerHTML = highlight(preflight);
     $("sql-lines").textContent = `${latest.trimEnd().split("\n").length} lines`;
     $("warnings").replaceChildren(
       ...result.warnings.map((w) => {
@@ -593,13 +607,24 @@ function refresh() {
     $("sql-code").textContent = "-- Export disabled until the plan is valid.";
     $("verify-code").textContent =
       "-- Export disabled until the plan is valid.";
+    $("preflight-code").textContent =
+      "-- Export disabled until the plan is valid.";
     $("sql-lines").textContent = "";
   }
   $("plan-list").replaceChildren(
     ...plan.map((op, i) => planItem(op, i, review?.[i])),
   );
   const off = !latest || !plan.length;
-  for (const id of ["copy", "download", "verify-copy", "verify-download"])
+  for (const id of [
+    "copy",
+    "download",
+    "verify-copy",
+    "verify-download",
+    "preflight-copy",
+    "preflight-download",
+    "plan-download",
+    "template-save",
+  ])
     $(id).disabled = off;
   $("coverage").innerHTML = Object.values(catalog(context().version))
     .map(
@@ -691,11 +716,9 @@ async function copy(text, what) {
       "Clipboard unavailable. Select the SQL preview or download the file.";
   }
 }
-function download(text, file) {
+function download(text, file, type = "application/sql;charset=utf-8") {
   if (!text) return;
-  const url = URL.createObjectURL(
-      new Blob([text], { type: "application/sql;charset=utf-8" }),
-    ),
+  const url = URL.createObjectURL(new Blob([text], { type })),
     a = document.createElement("a");
   a.href = url;
   a.download = file;
@@ -713,6 +736,105 @@ $("verify-copy").addEventListener("click", () =>
 $("verify-download").addEventListener("click", () =>
   download(verification, "permission-verification.sql"),
 );
+$("preflight-copy").addEventListener("click", () =>
+  copy(preflight, "Preflight SQL"),
+);
+$("preflight-download").addEventListener("click", () =>
+  download(preflight, "permission-preflight.sql"),
+);
+function builderPlanText() {
+  return serializePlan({
+    source: "builder",
+    platform: context().platform,
+    version: context().version,
+    name: $("template-name").value,
+    payload: plan,
+  });
+}
+function refreshTemplates(selected) {
+  let names = [];
+  try {
+    names = listTemplates(localStorage);
+  } catch {
+    names = [];
+  }
+  $("template-list").innerHTML = names.length
+    ? names.map((name) => `<option>${esc(name)}</option>`).join("")
+    : '<option value="">No templates saved yet</option>';
+  if (selected) $("template-list").value = selected;
+}
+function applyBuilderPlan(imported) {
+  if (imported.source !== "builder")
+    throw new Error(
+      "That is a wizard plan. Import it from the wizard Review step.",
+    );
+  generate(
+    { platform: imported.platform, version: imported.version },
+    imported.operations,
+  );
+  $("platform").value = imported.platform;
+  $("version").value = String(imported.version);
+  plan = imported.operations;
+  refresh();
+  $("status").textContent =
+    `Plan loaded (${imported.platform} ${imported.version}, ${plan.length} operations).` +
+    (imported.stripped?.length
+      ? " Secrets in the file were stripped, not used; re-enter any login password."
+      : "");
+}
+$("plan-download").addEventListener("click", () => {
+  const { text, stripped } = builderPlanText();
+  download(
+    text,
+    planFileName($("template-name").value),
+    "application/json;charset=utf-8",
+  );
+  if (stripped.length)
+    $("status").textContent =
+      "Plan JSON downloaded. Password stripped; it is never exported.";
+});
+$("plan-import").addEventListener("click", () => $("plan-file").click());
+$("plan-file").addEventListener("change", () => {
+  const file = $("plan-file").files?.[0];
+  if (!file) return;
+  file
+    .text()
+    .then((text) => applyBuilderPlan(parsePlan(text)))
+    .catch((err) => {
+      $("status").textContent = err.message;
+    });
+  $("plan-file").value = "";
+});
+$("template-save").addEventListener("click", () => {
+  try {
+    const name = saveTemplate(
+      localStorage,
+      $("template-name").value,
+      builderPlanText().text,
+    );
+    refreshTemplates(name);
+    $("status").textContent = `Template "${name}" saved in this browser. No password stored.`;
+  } catch (err) {
+    $("status").textContent = err.message;
+  }
+});
+$("template-load").addEventListener("click", () => {
+  try {
+    applyBuilderPlan(loadTemplate(localStorage, $("template-list").value));
+  } catch (err) {
+    $("status").textContent = err.message;
+  }
+});
+$("template-delete").addEventListener("click", () => {
+  try {
+    const name = deleteTemplate(localStorage, $("template-list").value);
+    refreshTemplates();
+    $("status").textContent = `Template "${name}" deleted.`;
+  } catch (err) {
+    $("status").textContent = err.message;
+  }
+});
+refreshTemplates();
 $("operation").value = operation;
 renderForm();
 refresh();
@@ -722,7 +844,7 @@ if ("serviceWorker" in navigator) {
     .then(() => navigator.serviceWorker.ready)
     .then(() => {
       $("offline-status").textContent =
-        "Offline cache ready · No form values saved";
+        "Offline cache ready · Templates save only when you click Save";
     })
     .catch(() => {
       $("offline-status").textContent =

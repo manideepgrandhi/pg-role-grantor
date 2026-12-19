@@ -293,7 +293,7 @@ const path = require("node:path");
     );
     check(
       await page.evaluate(async () =>
-        (await caches.keys()).includes("pg-role-grantor-v14"),
+        (await caches.keys()).includes("pg-role-grantor-v15"),
       ),
     );
     await page.setOfflineMode(true);

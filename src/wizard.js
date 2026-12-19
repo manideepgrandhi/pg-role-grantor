@@ -4,6 +4,16 @@
 import { esc } from "./form-fields.js";
 import { generate, generateUndo, checkClashes } from "./generator.js";
 import { generateVerification } from "./verification.js";
+import { generatePreflight } from "./preflight.js";
+import {
+  serializePlan,
+  parsePlan,
+  listTemplates,
+  saveTemplate,
+  loadTemplate,
+  deleteTemplate,
+  planFileName,
+} from "./plan-file.js";
 import { names } from "./sql-input.js";
 import { generatePassword } from "./password.js";
 import { highlight } from "./highlight.js";
@@ -69,7 +79,8 @@ const S = {
 };
 let latest = "",
   undo = "",
-  verification = "";
+  verification = "",
+  preflight = "";
 const context = () => ({
   platform: $("platform").value,
   version: Number($("version").value),
@@ -337,12 +348,13 @@ function stepReview() {
     const ops = all.map(toOperation);
     result = generate(context(), ops);
     verification = generateVerification(context(), ops).sql;
+    preflight = generatePreflight(context(), ops).sql;
     latest = result.sql;
     undoResult = generateUndo(context(), ops);
     undo = undoResult.sql;
   } catch (e) {
     error = e.message;
-    latest = undo = verification = "";
+    latest = undo = verification = preflight = "";
   }
   const showUndo = S.tab === "undo";
   const removing = S.cur.who === "remove";
@@ -360,7 +372,9 @@ ${
     : `<div class="tabs" role="tablist" aria-label="Generated script"><button type="button" role="tab" id="wiz-tab-script" data-tab="script" aria-selected="${!showUndo}">Script</button><button type="button" role="tab" id="wiz-tab-undo" data-tab="undo" aria-selected="${showUndo}">Undo</button></div>
 <div class="preview-toolbar"><span class="file-label">${showUndo ? "permission-undo.sql" : "permission-plan.sql"}</span><div><button class="button small" id="wiz-copy" type="button">${showUndo ? "Copy undo SQL" : "Copy SQL"}</button><button class="button small" id="wiz-download" type="button">Download .sql</button></div></div>
 <pre id="wiz-sql" tabindex="0" role="tabpanel" aria-label="${showUndo ? "Undo SQL script" : "Setup SQL script"}"><code id="wiz-sql-code">${highlight(showUndo ? undo : latest)}</code></pre>
-<details class="verification" id="wiz-verification"><summary>Verification SQL <span class="hint">read-only, run after setup</span></summary><div class="preview-toolbar"><span class="file-label">permission-verification.sql</span><div><button class="button small" id="wiz-verify-copy" type="button">Copy verification SQL</button><button class="button small" id="wiz-verify-download" type="button">Download .sql</button></div></div><pre tabindex="0" aria-label="Read-only verification SQL script"><code id="wiz-verify-code">${highlight(verification)}</code></pre></details>
+<details class="verification" id="wiz-preflight"><summary>Preflight SQL <span class="hint">read-only, run before setup · PASS / WARN / FAIL</span></summary><div class="preview-toolbar"><span class="file-label">permission-preflight.sql</span><div><button class="button small" id="wiz-preflight-copy" type="button">Copy preflight SQL</button><button class="button small" id="wiz-preflight-download" type="button">Download .sql</button></div></div><pre tabindex="0" aria-label="Read-only preflight SQL script"><code id="wiz-preflight-code">${highlight(preflight)}</code></pre></details>
+<details class="verification" id="wiz-verification"><summary>Verification SQL <span class="hint">read-only, run after setup · PASS / FAIL verdict per row</span></summary><div class="preview-toolbar"><span class="file-label">permission-verification.sql</span><div><button class="button small" id="wiz-verify-copy" type="button">Copy verification SQL</button><button class="button small" id="wiz-verify-download" type="button">Download .sql</button></div></div><pre tabindex="0" aria-label="Read-only verification SQL script"><code id="wiz-verify-code">${highlight(verification)}</code></pre></details>
+<section class="plan-file" aria-labelledby="wiz-plan-title"><h3 id="wiz-plan-title">Plan file &amp; templates</h3><p class="hint">Download this plan as JSON for review, or reload it later. Passwords are never exported; a fresh one is generated on import. Templates save in this browser only when you click Save.</p><div class="plan-file-row"><button class="button small" id="wiz-plan-download" type="button">Download plan JSON</button><button class="button small" id="wiz-plan-import" type="button">Import plan</button><input type="file" id="wiz-plan-file" accept="application/json,.json" aria-label="Plan JSON file to import" hidden></div><div class="plan-file-row"><input id="wiz-template-name" placeholder="Template name, e.g. app reader, prod" aria-label="Template name"><button class="button small" id="wiz-template-save" type="button">Save template</button></div><div class="plan-file-row"><select id="wiz-template-list" aria-label="Saved templates">${templateOptions()}</select><button class="button small" id="wiz-template-load" type="button">Load</button><button class="button small" id="wiz-template-delete" type="button">Delete</button></div></section>
 <details class="field advanced" id="wiz-notes"><summary>Before you run this <span class="adv-count">(${(showUndo ? undoResult : result).warnings.length} notes)</span></summary><ul class="wiz-warnings">${(showUndo ? undoResult : result).warnings.map((w) => `<li>${esc(w)}</li>`).join("")}</ul></details>`
 }<p id="wiz-status" class="hint" role="status" aria-live="polite"></p>`;
 }
@@ -444,16 +458,69 @@ async function copy(text, what) {
       "Clipboard unavailable. Select the SQL or download the file.";
   }
 }
-function download(text, file) {
-  const url = URL.createObjectURL(
-      new Blob([text], { type: "application/sql;charset=utf-8" }),
-    ),
+function download(text, file, type = "application/sql;charset=utf-8") {
+  const url = URL.createObjectURL(new Blob([text], { type })),
     a = document.createElement("a");
   a.href = url;
   a.download = file;
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
   $("wiz-status").textContent = `${file} downloaded.`;
+}
+
+function templateOptions() {
+  let names = [];
+  try {
+    names = listTemplates(localStorage);
+  } catch {
+    names = [];
+  }
+  return names.length
+    ? names.map((name) => `<option>${esc(name)}</option>`).join("")
+    : '<option value="">No templates saved yet</option>';
+}
+function wizardPlanText() {
+  return serializePlan({
+    source: "wizard",
+    platform: context().platform,
+    version: context().version,
+    name: $("wiz-template-name")?.value,
+    payload: { roles: S.roles, cur: S.cur },
+  });
+}
+function restoreRole(saved) {
+  const base = blank();
+  const role = { ...base, ...saved, custom: { ...base.custom, ...(saved.custom || {}) } };
+  for (const key of ["schemas", "groups", "sharers", "owners", "databases", "defaultTypes"])
+    if (!Array.isArray(role[key])) role[key] = [];
+  // Passwords never travel in a plan file: mint a fresh one for a login.
+  role.password = role.who === "login" ? generatePassword() : "";
+  return role;
+}
+function applyWizardPlan(plan) {
+  if (plan.source !== "wizard")
+    throw new Error("That is a full-builder plan. Import it in the full builder under More.");
+  const roles = plan.wizard.roles.map(restoreRole);
+  const cur = restoreRole(plan.wizard.cur);
+  // Validate before touching the current wizard state.
+  generate(
+    { platform: plan.platform, version: plan.version },
+    [...roles, cur].map(toOperation),
+  );
+  $("platform").value = plan.platform;
+  $("version").value = String(plan.version);
+  S.roles = roles;
+  S.cur = cur;
+  S.step = 4;
+  S.reached = 4;
+  S.tab = "script";
+  render();
+  $("wiz-status").textContent =
+    `Plan loaded (${plan.platform} ${plan.version}).` +
+    (cur.who === "login" || roles.some((r) => r.who === "login")
+      ? " A fresh password was generated; check it in step 1 before running."
+      : "") +
+    (plan.stripped?.length ? " Secrets in the file were stripped, not used." : "");
 }
 export function initWizard() {
   const root = $("wizard");
@@ -511,6 +578,40 @@ export function initWizard() {
     else if (t.id === "wiz-verify-copy") copy(verification, "Verification SQL");
     else if (t.id === "wiz-verify-download")
       download(verification, "permission-verification.sql");
+    else if (t.id === "wiz-preflight-copy") copy(preflight, "Preflight SQL");
+    else if (t.id === "wiz-preflight-download")
+      download(preflight, "permission-preflight.sql");
+    else if (t.id === "wiz-plan-download") {
+      const { text, stripped } = wizardPlanText();
+      download(text, planFileName($("wiz-template-name")?.value), "application/json;charset=utf-8");
+      if (stripped.length)
+        $("wiz-status").textContent =
+          "Plan JSON downloaded. Password stripped; a fresh one is generated on import.";
+    } else if (t.id === "wiz-plan-import") $("wiz-plan-file")?.click();
+    else if (t.id === "wiz-template-save") {
+      try {
+        const name = saveTemplate(localStorage, $("wiz-template-name").value, wizardPlanText().text);
+        render();
+        $("wiz-template-name").value = name;
+        $("wiz-status").textContent = `Template "${name}" saved in this browser. No password stored.`;
+      } catch (err) {
+        $("wiz-status").textContent = err.message;
+      }
+    } else if (t.id === "wiz-template-load") {
+      try {
+        applyWizardPlan(loadTemplate(localStorage, $("wiz-template-list").value));
+      } catch (err) {
+        $("wiz-status").textContent = err.message;
+      }
+    } else if (t.id === "wiz-template-delete") {
+      try {
+        const name = deleteTemplate(localStorage, $("wiz-template-list").value);
+        render();
+        $("wiz-status").textContent = `Template "${name}" deleted.`;
+      } catch (err) {
+        $("wiz-status").textContent = err.message;
+      }
+    }
   });
   root.addEventListener("keydown", (e) => {
     const id = e.target.id || "";
@@ -548,7 +649,16 @@ export function initWizard() {
       if (on && i < 0) list.push(v);
       if (!on && i >= 0) list.splice(i, 1);
     };
-    if (t.id === "wiz-defaults") c.defaults = t.checked;
+    if (t.id === "wiz-plan-file") {
+      const file = t.files?.[0];
+      if (file)
+        file
+          .text()
+          .then((text) => applyWizardPlan(parsePlan(text)))
+          .catch((err) => {
+            $("wiz-status").textContent = err.message;
+          });
+    } else if (t.id === "wiz-defaults") c.defaults = t.checked;
     else if (t.id === "wiz-own-schema") c.ownSchema = t.checked;
     else if (t.id === "wiz-reassign") {
       c.reassign = t.checked;

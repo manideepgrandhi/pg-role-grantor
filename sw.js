@@ -1,4 +1,4 @@
-const CACHE = "pg-role-grantor-v14";
+const CACHE = "pg-role-grantor-v15";
 const ASSETS = [
   "./",
   "./index.html",
@@ -22,6 +22,8 @@ const ASSETS = [
   "./src/wizard-plan.js",
   "./src/offboard.js",
   "./src/ownership.js",
+  "./src/preflight.js",
+  "./src/plan-file.js",
 ];
 self.addEventListener("install", (event) =>
   event.waitUntil(

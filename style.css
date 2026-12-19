@@ -1454,3 +1454,28 @@ html[data-theme="dark"] .button.primary:hover {
     grid-template-columns: 1fr;
   }
 }
+
+/* ---- v15: preflight verdicts, plan files and templates ---- */
+.plan-file {
+  border-top: 1px solid var(--line);
+  margin-top: 14px;
+  padding-top: 12px;
+}
+.plan-file h3 {
+  font-size: 13px;
+  margin: 0 0 4px;
+}
+.plan-file-row {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+.plan-file-row input,
+.plan-file-row select {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+.wiz-panel .plan-file {
+  margin-bottom: 14px;
+}
