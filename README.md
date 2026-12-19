@@ -8,13 +8,31 @@ No database connections, stored secrets, login screens, execution, analytics, ex
 
 ## Run locally
 
-Use Python 3 to serve the files:
+No install or build step is needed. Clone the repository, then serve the
+folder with Python 3:
 
 ```sh
+git clone https://github.com/manideepgrandhi/pg-role-grantor.git
+cd pg-role-grantor
 python3 -m http.server 8080 --bind 127.0.0.1
 ```
 
-Open `http://127.0.0.1:8080`. ES modules need HTTP, so opening `index.html` directly with `file://` is not supported. Clipboard access and service workers require HTTPS or localhost.
+Open `http://127.0.0.1:8080` in your browser. Stop the server with
+`Ctrl+C`. If port 8080 is busy, use another port, for example
+`python3 -m http.server 8090 --bind 127.0.0.1`, and open that port instead.
+With Node.js instead of Python, `npm run serve` does the same thing; there
+are no packages to install first.
+
+Everything runs in your browser: the local server only serves the static
+files, and no database connection is made. Opening `index.html` directly
+with `file://` is not supported, because the page uses ES modules, which
+browsers block from `file://`. Clipboard access and the offline service
+worker work on `localhost` / `127.0.0.1` and on HTTPS.
+
+The command above binds to `127.0.0.1`, so only your own machine can reach
+it. Binding to `0.0.0.0` would expose the page to your network; the tool
+itself stores nothing, but anyone who can open it could generate scripts,
+so only do that on a network you trust.
 
 ## Build a script
 
@@ -192,13 +210,13 @@ Defaults follow the role actually creating an object, not merely its schema owne
 
 Per-schema defaults add to global defaults. A per-schema REVOKE cannot cancel global grants or built-in PUBLIC permissions. PostgreSQL normally grants PUBLIC EXECUTE on new routines and PUBLIC USAGE on new types. Restricting that access needs a global default REVOKE for each creator and separate revokes on existing objects. Revocation can break dependent applications.
 
-Privileges are additive through PUBLIC, direct grants, memberships, and ownership. A role named reader is not a read-only guarantee. RLS, views, SECURITY DEFINER routines, existing grants, and other memberships can change effective access. The tool does not edit RLS policies, ownership, ALTER/DROP authority, privileged role attributes, AWS IAM, parameter groups, or host configuration.
+Privileges are additive through PUBLIC, direct grants, memberships, and ownership. A role named reader is not a read-only guarantee. RLS, views, SECURITY DEFINER routines, existing grants, and other memberships can change effective access. The tool does not edit RLS policies, privileged role attributes, AWS IAM, parameter groups, or host configuration. Ownership changes only where you explicitly choose them: the Owner level schema takeover, the Shared owner group move, and the Remove a login takeover.
 
 Aurora `rds_superuser` is not a PostgreSQL superuser. Managed host operations, tablespaces, extensions, language support, and parameter changes have AWS restrictions. In particular, normal `ALTER SYSTEM` administration is replaced by managed parameter groups. A syntactically valid GRANT is not evidence that AWS permits the operation.
 
 Names are entered without SQL quoting and quoted by the generator. Lists use commas or newlines. Qualified objects use `schema.name`. Names containing literal dots or list delimiters cannot be represented by these controls. Internal double quotes are escaped, control characters and names longer than 63 UTF-8 bytes are rejected, and SQL-like name text remains a quoted identifier. Routine argument types use a restricted grammar rather than raw SQL. No free-form SQL editor is exposed.
 
-Generated scripts use a transaction, with no automatic execution. Transactions do not convert PostgreSQL's partial-grant warnings into errors. Scripts are additive except where the user explicitly selects REVOKE. CASCADE can affect other users' dependent grants. No DROP ROLE or DROP OWNED operations are generated. The only ownership change is the optional `ALTER SCHEMA ... OWNER TO` of the wizard's Owner level, which you tick yourself.
+Generated scripts use a transaction, with no automatic execution. Transactions do not convert PostgreSQL's partial-grant warnings into errors. Scripts are additive except where you explicitly select REVOKE, use the Undo tab, or choose Remove a login. CASCADE can affect other users' dependent grants. `DROP ROLE` and `DROP OWNED BY` are generated only by Remove a login, which warns about active sessions first and cannot be undone by script. Ownership changes only in the Owner level schema takeover, the Shared owner group move, and the Remove a login takeover, each of which you select explicitly.
 
 ## Test
 
@@ -304,14 +322,19 @@ Publishing is a separate action from generating SQL. A local build does not prov
 
 See also the [What's new page](https://manideepgrandhi.github.io/pg-role-grantor/whats-new.html).
 
-- **Unreleased (v13)** Shared owner group: new **Move** choice (**Chosen schemas** per object, or **Everything** with `REASSIGN OWNED`), with a pre-check, 5 second lock timeout and SECURITY DEFINER / RLS warnings. Review has **Script | Undo** tabs. Step 1 has **Remove a login** (per database, then `DROP ROLE`). Cache `pg-role-grantor-v13`.
-- **Unreleased (v12)** New **Shared owner group** level in the wizard, for several logins that must ALTER and DROP the same objects (for example objects owned by `abc` that `xyz` has to manage). It creates a NOLOGIN owner group, makes the step 1 role and the extra logins members, and by default moves the current owner's objects with `REASSIGN OWNED BY ... TO` the group (untick it to only create the group). `REASSIGN OWNED` runs per database, moves every object the old owner owns in the connected database, and does not move privileges. The generated SQL starts with an RDS / Aurora warning (the admin must be a member of the current owner role) and a `SET ROLE` note. Optional default privileges for the group. New live test on PostgreSQL 14, 16 and 17, wired into CI. Service-worker cache `pg-role-grantor-v12`.
-- **Unreleased (v11)** Four-step role wizard (Who, What access, Add to groups, Review) replaces Create role, Access setup and Membership as the main flow. Grants go straight to the role from step 1, so creating a login and giving it access in one run no longer fails with "Existing group role has incompatible attributes". A plan-level clash check stops one name being both a LOGIN role and a NOLOGIN group, in the wizard and the full builder. Every script now runs roles first, then access, then memberships, which also fixes an access setup whose member was created later in the plan. New **Developer / create objects** level: CONNECT and TEMPORARY on the database, USAGE and CREATE on the schemas, optional default privileges. Owner level with optional schema takeover, and Custom level. Light / dark / auto theme on the shared `mg-theme` key. The previous builder is unchanged under **More**. GitHub Actions CI. Service-worker cache `pg-role-grantor-v11`.
+- **v14** (2026-12-19) New **Groups only (no direct grants)** wizard level: create or check a role and add it to existing groups, with no direct database, schema, or object grants. Release fixes: the offline service worker now caches every script the page imports (`src/offboard.js` and `src/ownership.js` were missing, so offline use was broken), the cache version is bumped, What's new and this changelog cover v11-v14 with release dates, the security-boundaries section matches the Shared owner and Remove a login behaviour, an MIT `LICENSE` is included, and `package.json` version matches the site version. A release test now checks that the service worker caches every file in `src/` and that the version is consistent across `sw.js`, `package.json`, this changelog, and What's new. Service-worker cache `pg-role-grantor-v14`.
+- **v13** (2026-12-07) Shared owner group: new **Move** choice (**Chosen schemas** per object, or **Everything** with `REASSIGN OWNED`), with a pre-check, 5 second lock timeout and SECURITY DEFINER / RLS warnings. Review has **Script | Undo** tabs. Step 1 has **Remove a login** (per database, then `DROP ROLE`). Cache `pg-role-grantor-v13`.
+- **v12** (2026-12-05) New **Shared owner group** level in the wizard, for several logins that must ALTER and DROP the same objects (for example objects owned by `abc` that `xyz` has to manage). It creates a NOLOGIN owner group, makes the step 1 role and the extra logins members, and by default moves the current owner's objects with `REASSIGN OWNED BY ... TO` the group (untick it to only create the group). `REASSIGN OWNED` runs per database, moves every object the old owner owns in the connected database, and does not move privileges. The generated SQL starts with an RDS / Aurora warning (the admin must be a member of the current owner role) and a `SET ROLE` note. Optional default privileges for the group. New live test on PostgreSQL 14, 16 and 17, wired into CI. Service-worker cache `pg-role-grantor-v12`.
+- **v11** (2026-12-04) Four-step role wizard (Who, What access, Add to groups, Review) replaces Create role, Access setup and Membership as the main flow. Grants go straight to the role from step 1, so creating a login and giving it access in one run no longer fails with "Existing group role has incompatible attributes". A plan-level clash check stops one name being both a LOGIN role and a NOLOGIN group, in the wizard and the full builder. Every script now runs roles first, then access, then memberships, which also fixes an access setup whose member was created later in the plan. New **Developer / create objects** level: CONNECT and TEMPORARY on the database, USAGE and CREATE on the schemas, optional default privileges. Owner level with optional schema takeover, and Custom level. Light / dark / auto theme on the shared `mg-theme` key. The previous builder is unchanged under **More**. GitHub Actions CI. Service-worker cache `pg-role-grantor-v11`.
 
 - **v10** (2026-11-19) Simpler UI, nothing removed: **Operation** comes first, then the engine and version. Rarely used settings moved into collapsed **Advanced options** with an "(N set)" count (future-object creators, grant and revoke options, membership options, FDW TLS). Field hints sit behind a **?** button. FDW setup is split into three numbered steps. The generated SQL is unchanged. Service-worker cache `pg-role-grantor-v10`.
 - **v9** (2026-11-12) Footer adds a **More tools** list of the other live sites (home, DB Cheat Sheet, pg-commands, Paisa Diary, Office Days, and the three RDS compliance What's new pages). Generator behaviour is unchanged. Service-worker cache `pg-role-grantor-v9`.
 - **v8** (2026-11-11) **Create role** adds an optional **WITH LOGIN** checkbox. Checking it shows a visible Password field with a 16-character random password from `crypto.getRandomValues` (unbiased, letters, digits, `!@#$%^&*_-`), editable, with **Regenerate**. The SQL becomes `CREATE ROLE ... LOGIN PASSWORD ...` with the same conservative attributes. Reruns leave an existing compatible LOGIN role and its password unchanged, and reject NOLOGIN or elevated roles. The password stays in memory only. It appears in the setup SQL, with a header warning, but never in the plan, review, or verification SQL. Default Create role, Access setup, and FDW are unchanged. Service-worker cache `pg-role-grantor-v8`.
 - **v7** (2026-11-11) Simpler UI: one **Operation** dropdown replaces the tabs, engine and version sit on one line, and the intro and badges are gone. **Grants** merges object grants and defaults with an Existing / Future toggle and multi-select object types (one statement per type, unsupported permissions skipped). Script plan and Permission summary are one expandable list. Verification SQL moved into its own disclosure. Future object creators are optional: blank omits `FOR ROLE`. Optional fields start blank with placeholders. Reader now adds sequence SELECT + USAGE, function EXECUTE, and future type USAGE. Writer adds TRUNCATE. Service-worker cache `pg-role-grantor-v7`.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
 
 ## References
 

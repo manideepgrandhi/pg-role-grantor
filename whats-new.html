@@ -37,7 +37,25 @@
       <p class="hint">PG role grantor builds PostgreSQL and Aurora PostgreSQL permission scripts in your browser. <a href="./">Open the site</a>.</p>
 
       <section class="card release">
-        <h2>Unreleased (v12) · shared owner group</h2>
+        <h2>v14 (2026-12-19) · groups only, offline fix</h2>
+        <ul>
+          <li><strong>New level: Groups only (no direct grants)</strong>. Create or check a role and add it to one or more existing groups. Nothing is granted directly on any database, schema, or object, so the role's access comes only from its groups.</li>
+          <li><strong>Fixed offline use</strong>: the service worker now caches every script the page imports. Two files were missing, so the site could fail to load offline after the first visit.</li>
+          <li>What's new and the README changelog now cover v11 to v14 with release dates, and the security notes match the Shared owner and Remove a login behaviour.</li>
+        </ul>
+      </section>
+
+      <section class="card release">
+        <h2>v13 (2026-12-07) · safe ownership move, Undo, remove a login</h2>
+        <ul>
+          <li><strong>Move choice for Shared owner group</strong>: move only the chosen schemas, object by object, or everything with <code>REASSIGN OWNED</code>. A pre-check lists what the current owner holds, a 5 second lock timeout guards the move, and SECURITY DEFINER functions and row level security tables that change owner produce warnings.</li>
+          <li><strong>Undo tab</strong> in Review: reverses each step, last step first, and drops roles the script may have created only if they own nothing.</li>
+          <li><strong>Remove a login</strong>: per database, warn about active sessions, revoke memberships and privileges, move owned objects to a takeover role, clear the rest with <code>DROP OWNED BY</code>, then one <code>DROP ROLE</code> at the end. It cannot be undone by script.</li>
+        </ul>
+      </section>
+
+      <section class="card release">
+        <h2>v12 (2026-12-05) · shared owner group</h2>
         <ul>
           <li><strong>New level: Shared owner group</strong>. When several logins must ALTER and DROP the same objects, for example objects owned by <code>abc</code> that <code>xyz</code> has to manage, the wizard creates a NOLOGIN owner group, adds the logins to it and moves the existing objects to it.</li>
           <li><strong>Move existing objects</strong> with <code>REASSIGN OWNED BY ... TO</code> the group. It is ticked by default and you can untick it. It runs per database, moves every object the old owner owns in the connected database (all schemas, plus any database or tablespace it owns) and does not move privileges.</li>
@@ -51,7 +69,7 @@ REASSIGN OWNED BY "abc" TO "app_owner";</code></pre>
       </section>
 
       <section class="card release">
-        <h2>Unreleased (v11) · role wizard</h2>
+        <h2>v11 (2026-12-04) · role wizard</h2>
         <ul>
           <li><strong>Four-step wizard</strong>: Who, What access, Add to groups, Review. It replaces Create role, Access setup and Membership as the main way to build a script.</li>
           <li><strong>Fixed:</strong> creating a login and giving it access in one run no longer fails with "Existing group role has incompatible attributes". The grants now go straight to the role you pick in step 1.</li>
